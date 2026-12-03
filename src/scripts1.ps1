@@ -42,11 +42,21 @@ function Get-RecipientTypeName([string]$Raw) {
 	}
 }
 
-# True if an add/remove error just means "nothing to do" (already a member on add, or
-# not a member on remove) rather than a real failure - used to summarize bulk runs.
-function Test-HarmlessMemberError([string]$Message) {
-	return ($Message -match "already a member|already exists|already has|is already|AlreadyExists|already present|isn't a member|is not a member|not a member|no matching|couldn't be found|not found")
+# True if an add/remove error just means "nothing to do" rather than a real failure - used to
+# summarize bulk runs. $Action matters: on an ADD, "not found / couldn't be found" is a REAL
+# failure (the person or target doesn't exist), never "already there"; only the "already a
+# member" family is harmless. On a REMOVE, "not a member / not found" also means nothing to do.
+function Test-HarmlessMemberError([string]$Message, [string]$Action = 'add') {
+	if ($Action -eq 'remove') {
+		return ($Message -match "already a member|already exists|already has|is already|AlreadyExists|already present|isn't a member|is not a member|not a member|no matching|couldn't be found|not found")
+	}
+	return ($Message -match "already a member|already exists|already has|is already|AlreadyExists|already present")
 }
+
+# True while a tenant switch / sign-in is mid-flight. A function (not a bare $script: read) so it
+# reads the real script scope from inside a .GetNewClosure() handler, where $script:TenantSwitching
+# is a dead dynamic-module variable that always comes back empty.
+function Test-TenantBusy { return [bool]$script:TenantSwitching }
 
 # Show ONE summary popup after a bulk add/remove (instead of a popup per row). $Counts has
 # done/noop/failed/skipped; $Action is 'add' or 'remove' for the wording.
@@ -191,21 +201,43 @@ function Invoke-MemberRoute {
 				}
 			}
 		}
-		# ---- run each cmdlet step, painting ONE repaint right before each blocking call ----
+		# ---- run each cmdlet step in ITS OWN try, painting ONE repaint right before each blocking
+		# call. A harmless error on one step (already there / already not a member) still lets the
+		# next step run; a real failure stops this row. The pair's outcome is the TRUTH of the steps:
+		# done = at least one step really granted/removed and none failed; noop = every step was
+		# already in the wanted state; failed = any step really failed - and we name the earlier step
+		# that DID work so "Full Access was granted, but Send As failed" is honest.
 		$nSteps = $(if ($lookedUp) { 1 } else { 0 }) + $cmdSteps.Count
 		$k = if ($lookedUp) { 1 } else { 0 }
+		$grantedSteps = [System.Collections.Generic.List[string]]::new()   # steps that really did something
+		$failStep = ''; $failMsg = ''                                       # the first step that really failed
 		foreach ($step in $cmdSteps) {
 			$k++
 			$screenMs += (Write-MemberStep $progressBar1 $k $nSteps "$verbing $Member $prep ${describe}: $($step.Name)$suffix" $lo $hi $RowIndex $RowTotal $sw)
 			$c0 = $sw.ElapsedMilliseconds
-			& $step.Run
-			$timeParts.Add("$($step.Name) $($sw.ElapsedMilliseconds - $c0) ms")
+			$stepFailed = $false
+			try { $null = & $step.Run; $grantedSteps.Add($step.Name) }
+			catch {
+				$em = "$($_.Exception.Message)".Trim()
+				if (-not (Test-HarmlessMemberError $em $Action)) { if (-not $failStep) { $failStep = $step.Name; $failMsg = $em }; $stepFailed = $true }
+			}
+			finally { $timeParts.Add("$($step.Name) $($sw.ElapsedMilliseconds - $c0) ms") }
+			if ($stepFailed) { break }
 		}
-		$res.Status = 'done'
+		if ($failStep) {
+			$word = if ($isRemove) { 'removed' } else { 'granted' }
+			$res.Status = 'failed'
+			$res.Message = if ($grantedSteps.Count) { "$($grantedSteps -join ' and ') was $word, but $failStep failed: $failMsg" } else { "$failStep failed: $failMsg" }
+		} elseif ($grantedSteps.Count) {
+			$res.Status = 'done'
+		} else {
+			$res.Status = 'noop'
+		}
 	} catch {
+		# Only the type lookup / unexpected errors reach here - each cmdlet step is caught above.
 		$msg = "$($_.Exception.Message)".Trim()
 		$res.Message = $msg
-		$res.Status = if (Test-HarmlessMemberError $msg) { 'noop' } else { 'failed' }
+		$res.Status = if (Test-HarmlessMemberError $msg $Action) { 'noop' } else { 'failed' }
 	} finally {
 		try {
 			$rowTag = if ($RowTotal -gt 0) { "row $RowIndex of $RowTotal | " } else { '' }
@@ -465,6 +497,15 @@ function New-PasteMembersDialog {
 " | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 		if ($members.Count -eq 0) { Show-Notice 'Nothing to do' "No people to $verbLow - paste some text with email addresses at the top." 'Warn'; return }
 		if ($targets.Count -eq 0) { Show-Notice 'Nothing to do' 'Add at least one target (distribution list, shared mailbox, or Teams / M365 group) at the bottom.' 'Warn'; return }
+		# Never grant/remove against a half-switched tenant. If a tenant switch is mid-flight, or we're
+		# not signed in, refuse BEFORE locking, resetting the clock or calling anything - the list is
+		# left exactly as typed. (Test-TenantBusy / Test-SignedIn are functions so they read the real
+		# script scope from inside this .GetNewClosure() handler.)
+		if ((Test-TenantBusy) -or -not (Test-SignedIn)) {
+			$why = if (Test-TenantBusy) { 'A tenant switch is in progress' } else { 'Not connected' }
+			$what = if (Test-TenantBusy) { "A tenant switch is still finishing. Wait for it to complete, then try again - nothing was changed." } else { "Connect to the tenant first (top bar) - nothing was changed." }
+			Show-Notice $why $what 'Warn'; return
+		}
 		# Swap guard: the top box should hold PEOPLE; the bottom box should hold the lists / groups /
 		# mailboxes they go into. If a "person" is really a list/group, the boxes were probably filled
 		# the wrong way round - ask before running anything.
@@ -477,6 +518,11 @@ function New-PasteMembersDialog {
 		Lock-ScriptWindow $win
 		$runFinished = $false
 		try {
+		# Time the CHECKING phase (the lookups) on its own, so the "~each / ~left" readout on the add
+		# loop below never counts this time. One "timing: checking X lookups Y ms" line (no names) goes
+		# out from the finally that closes this phase, even if the swap guard sends the user back.
+		$chkSw = [System.Diagnostics.Stopwatch]::StartNew(); $chkLookups = 0
+		try {
 		# ---- Checking phase (bar ~2-12%): people first, then EVERY target, before any add ----
 		$swapPeople = [System.Collections.Generic.List[string]]::new()
 		$pc = [Math]::Max(1, [Math]::Min(25, $members.Count)); $pn = 0
@@ -485,6 +531,7 @@ function New-PasteMembersDialog {
 			Set-StatusDetail "$pn of $pc"
 			Set-LoopProgress $pn $pc 2 7
 			Set-ItemStatus "Checking person $pn of ${pc}: $sm"
+			$chkLookups++
 			$smc = Get-RecipientCategory $sm
 			if ($smc -eq 'DistributionList' -or $smc -eq 'UnifiedGroup') { [void]$swapPeople.Add($sm) }
 		}
@@ -501,9 +548,14 @@ function New-PasteMembersDialog {
 			Set-StatusDetail "$tn of $tc"
 			Set-LoopProgress $tn $tc 7 12
 			Set-ItemStatus "Checking $checkKind $tn of ${tc}: $t"
+			$chkLookups++
 			$tcat = Get-RecipientCategory $t
 			$tname = Get-RecipientTypeName (Get-LastRecipientRaw)
 			$targetInfo[$t] = @{ Cat = $tcat; Name = $tname }
+		}
+		} finally {
+			# One plain-words line for the whole checking phase (lookup count + ms). No names/addresses.
+			try { Write-Host ("timing: checking $chkLookups lookups " + $chkSw.ElapsedMilliseconds + " ms") } catch {}
 		}
 		$counts = @{ done = 0; noop = 0; failed = 0; skipped = 0; targetsSkipped = 0 }
 		$lines = [System.Collections.Generic.List[string]]::new()
@@ -528,6 +580,10 @@ function New-PasteMembersDialog {
 		# Cache external-address resolution per click, so the same person isn't re-looked-up / re-invited
 		# for every target they're added to (a big saver when adding to many lists at once).
 		$extContactCache = @{}; $extGuestCache = @{}
+		# Restart the throughput clock HERE, after the checks, Get-AcceptedDomainList and both popups,
+		# so "~Xs each / ~Ys left" times only the actual adding - not the checking or the time the user
+		# spent reading a Yes/No dialog. (A function: a bare $script: write wouldn't stick in a closure.)
+		Reset-Throughput
 		$pi = 0; $ptot = [Math]::Max(1, $members.Count * $targets.Count)
 		foreach ($target in $targets) {
 			$cat = $targetInfo[$target].Cat
@@ -543,42 +599,94 @@ function New-PasteMembersDialog {
 			$addedM = [System.Collections.Generic.List[string]]::new()
 			$noopM  = [System.Collections.Generic.List[string]]::new()
 			$failM  = [System.Collections.Generic.List[string]]::new()
+			$harmAction = if ($isRemove) { 'remove' } else { 'add' }
 			foreach ($m in $members) {
 				$pi++
 				$verbNow = if ($isRemove) { "Removing $m from the $typeName $target" } else { "Adding $m to the $typeName $target" }
-				Set-LoopProgress $pi $ptot 12 95
-				$tp = Get-ThroughputText ($pi - 1) $ptot
-				Set-StatusDetail ("$pi of $ptot" + $(if ($tp) { " · $tp" } else { '' }))
-				Set-ItemStatus "$verbNow ($pi of $ptot)"
+				# Per-pair clock: time the screen repaint and each grant/remove step on their own, and
+				# write ONE plain-words "timing: pair i of N | <step> X ms | ... | screen X ms" from the
+				# finally - no addresses/names. The screen time is measured, never counted as add time.
+				$pairSw = [System.Diagnostics.Stopwatch]::StartNew(); $pairScreen = 0
+				$pairParts = [System.Collections.Generic.List[string]]::new()
 				try {
+					$s0 = $pairSw.ElapsedMilliseconds
+					Set-LoopProgress $pi $ptot 12 95
+					$tp = Get-ThroughputText ($pi - 1) $ptot
+					Set-StatusDetail ("$pi of $ptot" + $(if ($tp) { " · $tp" } else { '' }))
+					Set-ItemStatus "$verbNow ($pi of $ptot)"
+					$pairScreen += ($pairSw.ElapsedMilliseconds - $s0)
+					# Build this pair's steps (name + the blocking call). External pre-checks that decide a
+					# SKIP throw BEFORE any grant, so they fall through to the outer catch as a skip.
+					$steps = [System.Collections.Generic.List[object]]::new()
 					if ($isRemove) {
 						switch ($cat) {
-							'DistributionList' { Remove-DistributionGroupMember -Identity $target -Member $m -Confirm:$false -ErrorAction Stop }
-							'UnifiedGroup'     { Remove-UnifiedGroupLinks -Identity $target -LinkType Members -Links $m -Confirm:$false -ErrorAction Stop }
-							'Mailbox'          {
-								Remove-MailboxPermission -Identity $target -User $m -AccessRights FullAccess -InheritanceType All -Confirm:$false -ErrorAction Stop
-								Remove-RecipientPermission -Identity $target -Trustee $m -AccessRights SendAs -Confirm:$false -ErrorAction Stop
+							'DistributionList' { $steps.Add(@{ Name = 'member'; Run = { Remove-DistributionGroupMember -Identity $target -Member $m -Confirm:$false -ErrorAction Stop } }) }
+							'UnifiedGroup'     { $steps.Add(@{ Name = 'member'; Run = { Remove-UnifiedGroupLinks -Identity $target -LinkType Members -Links $m -Confirm:$false -ErrorAction Stop } }) }
+							'Mailbox' {
+								$steps.Add(@{ Name = 'Full Access'; Run = { Remove-MailboxPermission -Identity $target -User $m -AccessRights FullAccess -InheritanceType All -Confirm:$false -ErrorAction Stop } })
+								$steps.Add(@{ Name = 'Send As'; Run = { Remove-RecipientPermission -Identity $target -Trustee $m -AccessRights SendAs -Confirm:$false -ErrorAction Stop } })
 							}
 						}
 					} else {
 						switch ($cat) {
-							'DistributionList' { $mm = $m; if ($externalSet.Contains($m)) { if ($externalMode -ne 'bring-in') { throw 'SP_SKIP' }; if (-not $extContactCache.ContainsKey($m)) { $extContactCache[$m] = Resolve-OrCreateMailContact $m }; $mm = $extContactCache[$m] }; Add-DistributionGroupMember -Identity $target -Member $mm -ErrorAction Stop }
-							'UnifiedGroup'     { if ($externalSet.Contains($m)) { if ($externalMode -ne 'bring-in') { throw 'SP_SKIP' }; if (-not $extGuestCache.ContainsKey($m)) { $extGuestCache[$m] = Resolve-OrInviteGuest $m }; $gid = $extGuestCache[$m]; Add-GuestToUnifiedGroup $target $gid } else { Add-UnifiedGroupLinks -Identity $target -LinkType Members -Links $m -ErrorAction Stop } }
-							'Mailbox'          {
+							'DistributionList' {
+								$mm = $m
+								if ($externalSet.Contains($m)) { if ($externalMode -ne 'bring-in') { throw 'SP_SKIP' }; if (-not $extContactCache.ContainsKey($m)) { $extContactCache[$m] = Resolve-OrCreateMailContact $m }; $mm = $extContactCache[$m] }
+								$steps.Add(@{ Name = 'member'; Run = { Add-DistributionGroupMember -Identity $target -Member $mm -ErrorAction Stop } })
+							}
+							'UnifiedGroup' {
+								if ($externalSet.Contains($m)) {
+									if ($externalMode -ne 'bring-in') { throw 'SP_SKIP' }
+									if (-not $extGuestCache.ContainsKey($m)) { $extGuestCache[$m] = Resolve-OrInviteGuest $m }
+									$gid = $extGuestCache[$m]
+									$steps.Add(@{ Name = 'member'; Run = { Add-GuestToUnifiedGroup $target $gid } })
+								} else {
+									$steps.Add(@{ Name = 'member'; Run = { Add-UnifiedGroupLinks -Identity $target -LinkType Members -Links $m -ErrorAction Stop } })
+								}
+							}
+							'Mailbox' {
 								if ($externalSet.Contains($m)) { throw 'SP_SKIP_MB' }
-								Add-MailboxPermission -Identity $target -User $m -AccessRights FullAccess -InheritanceType All -AutoMapping $true -ErrorAction Stop
-								Add-RecipientPermission -Identity $target -Trustee $m -AccessRights SendAs -Confirm:$false -ErrorAction Stop
+								$steps.Add(@{ Name = 'Full Access'; Run = { Add-MailboxPermission -Identity $target -User $m -AccessRights FullAccess -InheritanceType All -AutoMapping $true -ErrorAction Stop } })
+								$steps.Add(@{ Name = 'Send As'; Run = { Add-RecipientPermission -Identity $target -Trustee $m -AccessRights SendAs -Confirm:$false -ErrorAction Stop } })
 							}
 						}
 					}
-					Write-Host "$m $(if ($isRemove) { 'removed from' } else { 'added to' }) the $typeName `"$target`""
-					$counts.done++; $addedM.Add($m)
+					# Run each step in its OWN try: a harmless error (already there / already not a member)
+					# moves on to the next step; a real failure stops the pair. The pair's outcome is the
+					# TRUTH of the steps - done only if something really changed and nothing failed.
+					$grant = [System.Collections.Generic.List[string]]::new()
+					$failN = ''; $failE = ''
+					foreach ($st in $steps) {
+						$c0 = $pairSw.ElapsedMilliseconds
+						$stepFailed = $false
+						try { $null = & $st.Run; $grant.Add($st.Name) }
+						catch {
+							$em = "$($_.Exception.Message)".Trim()
+							if (-not (Test-HarmlessMemberError $em $harmAction)) { if (-not $failN) { $failN = $st.Name; $failE = $em }; $stepFailed = $true }
+						}
+						finally { $pairParts.Add("$($st.Name) $($pairSw.ElapsedMilliseconds - $c0) ms") }
+						if ($stepFailed) { break }
+					}
+					if ($failN) {
+						$word = if ($isRemove) { 'removed' } else { 'granted' }
+						$why = if ($grant.Count) { "$($grant -join ' and ') was $word, but $failN failed: $failE" } else { "$failN failed: $failE" }
+						Write-Host "Failed: $m on '$target': $why" -ForegroundColor Red
+						$counts.failed++; $anyFailed = $true; $failM.Add("$m - $why")
+					} elseif ($grant.Count) {
+						Write-Host "$m $(if ($isRemove) { 'removed from' } else { 'added to' }) the $typeName `"$target`""
+						$counts.done++; $addedM.Add($m)
+					} else {
+						Write-Host "${m}: nothing to do on '$target'." -ForegroundColor Yellow
+						$counts.noop++; $noopM.Add($m)
+					}
 				} catch {
 					$msg = "$($_.Exception.Message)".Trim()
 					if ($msg -eq 'SP_SKIP') { Write-Host "${m}: external, skipped on '$target'." -ForegroundColor Yellow; $skipM.Add("$m (external - skipped)"); $counts.skipped++ }
 						elseif ($msg -eq 'SP_SKIP_MB') { Write-Host "${m}: external, can't get mailbox access on '$target'." -ForegroundColor Yellow; $skipM.Add("$m (external - no mailbox access)"); $counts.skipped++ }
-						elseif (Test-HarmlessMemberError $msg) { Write-Host "${m}: nothing to do on '$target'." -ForegroundColor Yellow; $counts.noop++; $noopM.Add($m) }
+						elseif (Test-HarmlessMemberError $msg $harmAction) { Write-Host "${m}: nothing to do on '$target'." -ForegroundColor Yellow; $counts.noop++; $noopM.Add($m) }
 					else { Write-Host "Failed: $m on '$target': $msg" -ForegroundColor Red; $counts.failed++; $anyFailed = $true; $failM.Add($m) }
+				} finally {
+					try { Write-Host ("timing: pair $pi of $ptot | " + ((@($pairParts) + "screen $pairScreen ms") -join ' | ')) } catch {}
 				}
 			}
 			# Name the actual addresses under each target (not just counts) so it's clear WHAT
@@ -1798,7 +1906,7 @@ function Copy-UserAccess([string]$Target, [object[]]$Items, [scriptblock]$Progre
             Write-Host "  copied $($it.Kind): $($it.Name)" -ForegroundColor Cyan
         } catch {
             $msg = "$($_.Exception.Message)".Trim()
-            if (Test-HarmlessMemberError $msg) { $already++; Write-Host "  already had $($it.Kind): $($it.Name)" -ForegroundColor Yellow }
+            if (Test-HarmlessMemberError $msg 'add') { $already++; Write-Host "  already had $($it.Kind): $($it.Name)" -ForegroundColor Yellow }
             else { $failed += "$($it.Name) [$($it.Kind)] - $msg"; Write-Host "  couldn't copy $($it.Kind) '$($it.Name)': $msg" -ForegroundColor Red }
         }
     }

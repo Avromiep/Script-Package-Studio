@@ -68,6 +68,7 @@ $script:AllTiming = [System.Collections.Generic.List[string]]::new()
 $script:LastTiming = ''
 $script:Types = @{}
 $script:ThrowOn = $null
+$script:ThrowMsgs = $null   # per-cmdlet exact error text, so we can test "already has" vs "couldn't be found"
 $script:LastCounts = $null
 
 function Set-ItemStatusText([string]$Text) { $script:UI.StatusText.Text = "$Text" }
@@ -76,7 +77,11 @@ function Set-ItemStatus([string]$Text) { $script:UI.StatusText.Text = "$Text" }
 function Update-UiNow([bool]$Throttle = $false) { $script:PumpLog.Add([pscustomobject]@{ Text = "$($script:UI.StatusText.Text)"; Detail = "$($script:UI.StatusDetail.Text)"; Bar = [int]$progressBar1.Value }) }
 function Get-RecipientCategory([string]$Target) { $m = $script:Types["$Target"]; $script:LastRecipientRaw = "$Target"; if ($m) { return $m.Cat } return 'Other' }
 function Get-RecipientTypeName([string]$Raw) { $m = $script:Types["$Raw"]; if ($m) { return $m.Name } return '' }
-function Log-Cmd([string]$Name, [string]$Id, [string]$Who) { $script:CmdLog.Add("$Name $Id $Who"); if ($script:ThrowOn -eq $Name -or "$Id" -like 'bad*') { throw "mock failure for $Who on $Id" } }
+function Log-Cmd([string]$Name, [string]$Id, [string]$Who) {
+	$script:CmdLog.Add("$Name $Id $Who")
+	if ($script:ThrowMsgs -and $script:ThrowMsgs.ContainsKey($Name)) { throw $script:ThrowMsgs[$Name] }
+	if ($script:ThrowOn -eq $Name -or "$Id" -like 'bad*') { throw "mock failure for $Who on $Id" }
+}
 function Add-MailboxPermission    { param($Identity,$User,$AccessRights,$InheritanceType,$AutoMapping,$ErrorAction) Log-Cmd 'Add-MailboxPermission' $Identity $User }
 function Remove-MailboxPermission { param($Identity,$User,$AccessRights,$InheritanceType,$Confirm,$ErrorAction) Log-Cmd 'Remove-MailboxPermission' $Identity $User }
 function Add-RecipientPermission    { param($Identity,$Trustee,$AccessRights,$Confirm,$ErrorAction) Log-Cmd 'Add-RecipientPermission' $Identity $Trustee }
@@ -201,6 +206,68 @@ Reset-Throughput
 $r = Run-Route -Target 'zz@contoso.com' -Member $who -Action 'add' -Right 'FullAndSendAs' -Ri 1 -Rt 1 -Cache @{}
 Assert ("$($r.Status)" -eq 'unknown') "an untyped target returns 'unknown'" "status=$($r.Status)"
 Assert ($script:LastTiming -like 'timing: *lookup *ms*screen *ms' -and $script:LastTiming -notmatch '@') "unknown row still logs a clean timing line" "line=$($script:LastTiming)"
+
+# ================= (b) per-step outcomes: each step in its own try, truthful pair result =================
+Write-Host "(b) per-step outcomes (add/remove): a real failure after a grant is 'failed', and says so"
+$script:Types = @{ $mbx = @{ Cat = 'Mailbox'; Name = 'shared mailbox' } }
+
+# (b1) Send As throws a REAL error after Full Access worked -> failed, and the text names Full Access.
+$script:ThrowMsgs = @{ 'Add-RecipientPermission' = 'the service is on fire' }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'add' -Right 'FullAndSendAs' -Ri 1 -Rt 1 -Cache @{}
+$script:ThrowMsgs = $null
+Assert ("$($r.Status)" -eq 'failed') "(b1) add: Send As real error after Full Access => failed" "status=$($r.Status)"
+Assert ($r.Message -like 'Full Access was granted, but Send As failed:*') "(b1) the message says Full Access was granted" "msg=$($r.Message)"
+Assert ((@($script:CmdLog | Where-Object { $_ -like 'Add-MailboxPermission *' }).Count -eq 1) -and (@($script:CmdLog | Where-Object { $_ -like 'Add-RecipientPermission *' }).Count -eq 1)) "(b1) both steps were attempted (Full Access ran, then Send As)"
+Assert ($script:LastTiming -like '*Full Access *ms*Send As *ms*' -and $script:LastTiming -notmatch '@' -and $script:LastTiming -notmatch 'on fire') "(b1) timing still written on a thrown step, no address / error text" "line=$($script:LastTiming)"
+
+# (b2) Full Access throws a HARMLESS 'already has' -> Send As still runs and the pair is done.
+$script:ThrowMsgs = @{ 'Add-MailboxPermission' = 'user already has Full Access on this mailbox' }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'add' -Right 'FullAndSendAs' -Ri 1 -Rt 1 -Cache @{}
+$script:ThrowMsgs = $null
+Assert ("$($r.Status)" -eq 'done') "(b2) a harmless Full Access error still lets Send As run; pair is done" "status=$($r.Status)"
+Assert (@($script:CmdLog | Where-Object { $_ -like 'Add-RecipientPermission *' }).Count -eq 1) "(b2) Send As ran after the harmless Full Access error"
+
+# (b3) Both steps already there -> noop.
+$script:ThrowMsgs = @{ 'Add-MailboxPermission' = 'already has'; 'Add-RecipientPermission' = 'is already present' }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'add' -Right 'FullAndSendAs' -Ri 1 -Rt 1 -Cache @{}
+$script:ThrowMsgs = $null
+Assert ("$($r.Status)" -eq 'noop') "(b3) both steps already there => noop" "status=$($r.Status)"
+
+# (b4) REMOVE: Send As removal throws a real error after Full Access was removed -> failed, names Full Access.
+$script:ThrowMsgs = @{ 'Remove-RecipientPermission' = 'the service is on fire' }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'remove' -Right 'FullAndSendAs' -Ri 1 -Rt 1 -Cache @{}
+$script:ThrowMsgs = $null
+Assert ("$($r.Status)" -eq 'failed') "(b4) remove: Send As real error after Full Access removed => failed" "status=$($r.Status)"
+Assert ($r.Message -like 'Full Access was removed, but Send As failed:*') "(b4) the message says Full Access was removed" "msg=$($r.Message)"
+
+# ================= (c) on an ADD, 'couldn't be found' is a FAILURE; on a REMOVE it's noop =================
+Write-Host "(c) 'couldn't be found': failure on add, nothing-to-do on remove"
+$script:ThrowMsgs = @{ 'Add-RecipientPermission' = "the recipient couldn't be found" }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'add' -Right 'SendAs' -Ri 1 -Rt 1 -Cache @{}
+$script:ThrowMsgs = $null
+Assert ("$($r.Status)" -eq 'failed') "(c) add: 'couldn't be found' is a real failure, never 'already there'" "status=$($r.Status)"
+$script:ThrowMsgs = @{ 'Remove-RecipientPermission' = "the recipient couldn't be found" }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'remove' -Right 'SendAs' -Ri 1 -Rt 1 -Cache @{}
+$script:ThrowMsgs = $null
+Assert ("$($r.Status)" -eq 'noop') "(c) remove: 'couldn't be found' means nothing to remove (noop)" "status=$($r.Status)"
+
+# ================= (d) cmdlets that emit objects: the route still returns ONE hashtable =================
+Write-Host "(d) cmdlet output is discarded: Invoke-MemberRoute returns a single hashtable, never an array"
+$saveA = ${function:Add-MailboxPermission}; $saveR = ${function:Add-RecipientPermission}
+function Add-MailboxPermission { param($Identity,$User,$AccessRights,$InheritanceType,$AutoMapping,$ErrorAction) $script:CmdLog.Add("Add-MailboxPermission $Identity $User"); [pscustomobject]@{ Granted = 'full' } }
+function Add-RecipientPermission { param($Identity,$Trustee,$AccessRights,$Confirm,$ErrorAction) $script:CmdLog.Add("Add-RecipientPermission $Identity $Trustee"); [pscustomobject]@{ Granted = 'sendas' } }
+Reset-Throughput
+$r = Run-Route -Target $mbx -Member $who -Action 'add' -Right 'FullAndSendAs' -Ri 1 -Rt 1 -Cache @{}
+${function:Add-MailboxPermission} = $saveA; ${function:Add-RecipientPermission} = $saveR
+Assert ($r -is [hashtable]) "(d) the return is a hashtable" "type=$($r.GetType().Name)"
+Assert (@($r).Count -eq 1) "(d) the return is one object, not an array" "count=$(@($r).Count)"
+Assert ("$($r.Status)" -eq 'done') "(d) the pair is still done" "status=$($r.Status)"
 
 # ================= (i) remove-member bulk loops =================
 $start = Get-Location

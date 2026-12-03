@@ -46,15 +46,19 @@ $script:MockTypes = @{}
 $script:ConfirmAnswer = $false
 $script:LockDepth = 0; $script:NestedLock = $false
 $script:people = ''; $script:targets = ''; $script:isRemove = $false; $script:kind = ''
+$script:SignedIn = $true; $script:TenantBusy = $false   # the Add All tenant gate reads these (functions)
 
 function Get-Recipient { param([string]$Identity, $ErrorAction)
+	$script:Log.Add("getrecipient $Identity")
 	$m = $script:MockTypes["$Identity"]
 	if (-not $m -or $m -eq 'UNKNOWN') { throw "recipient not found: $Identity" }
 	[pscustomobject]@{ RecipientTypeDetails = $m.Details; RecipientType = $m.Type }
 }
-function Get-AcceptedDomain { param($ErrorAction) [pscustomobject]@{ DomainName = 'contoso.com' } }
+function Get-AcceptedDomain { param($ErrorAction) $script:Log.Add('getaccepteddomain'); [pscustomobject]@{ DomainName = 'contoso.com' } }
+$script:FailCmd = ''; $script:FailMsg = ''   # make ONE named cmdlet throw a chosen real error
 function script:LogCmd([string]$Name, [string]$Id, [string]$Member) {
 	$script:Log.Add("start $Name $Id $Member")
+	if ($script:FailCmd -and $Name -eq $script:FailCmd) { throw $script:FailMsg }
 	if ("$Id" -match '^bad') { throw "mock failure on $Id" }
 }
 function Add-MailboxPermission    { param($Identity,$User,$AccessRights,$InheritanceType,$AutoMapping,$ErrorAction) LogCmd 'Add-MailboxPermission' $Identity $User }
@@ -78,6 +82,11 @@ function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') {
 function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '') { $script:Log.Add("confirm $Title"); return $script:ConfirmAnswer }
 function Lock-ScriptWindow($Window) { if ($script:LockDepth -gt 0) { $script:NestedLock = $true }; $script:LockDepth++; $script:Log.Add('lock') }
 function Unlock-ScriptWindow { if ($script:LockDepth -gt 0) { $script:LockDepth-- }; $script:Log.Add('unlock') }
+# Reset-Throughput is logged so we can assert WHERE the add clock restarts (after the checks + popups).
+function Reset-Throughput { $script:TpStart = $null; $script:TpCount = 0; $script:Log.Add('reset') }
+# The Add All tenant gate: both are functions in the app so they read the real script scope from the closure.
+function Test-SignedIn { return $script:SignedIn }
+function Test-TenantBusy { return $script:TenantBusy }
 
 # fake New-PasteMembersDialog whose ShowDialog() runs the REAL Add_Click block
 function New-PasteMembersDialog {
@@ -98,12 +107,16 @@ function New-PasteMembersDialog {
 	return $win
 }
 
-function Run-Paste([string]$People, [string]$Targets, [string]$Action, [string]$Kind, [hashtable]$Types, [bool]$Confirm = $false) {
+function Run-Paste([string]$People, [string]$Targets, [string]$Action, [string]$Kind, [hashtable]$Types, [bool]$Confirm = $false, [bool]$SignedIn = $true, [bool]$TenantBusy = $false) {
 	$script:people = $People; $script:targets = $Targets; $script:isRemove = ($Action -eq 'remove'); $script:kind = $Kind
 	$script:MockTypes = $Types; $script:ConfirmAnswer = $Confirm
+	$script:SignedIn = $SignedIn; $script:TenantBusy = $TenantBusy
 	$script:Log = [System.Collections.Generic.List[string]]::new()
 	$progressBar1.Value = 0; $script:UI.StatusText.Text = ''; $script:UI.StatusDetail.Text = ''
 	Reset-Throughput; $script:LockDepth = 0; $script:NestedLock = $false
+	# capture the handler's own "timing:" and "Failed:" Write-Host lines (function-scoped, so the test's
+	# own PASS/FAIL printing is untouched once this returns).
+	function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $line = ($a -join ' '); if ($line -like 'timing:*' -or $line -like 'Failed:*') { $script:Log.Add($line) } }
 	try { Show-PasteMembersDialog -Action $Action -TargetKind $Kind } catch { $script:Log.Add("threw $($_.Exception.Message)") }
 	return $script:Log
 }
@@ -111,7 +124,7 @@ function IdxFirst($log, [string]$needle) { for ($k = 0; $k -lt $log.Count; $k++)
 function Bars($log) { @($log | Where-Object { $_ -like 'pump *' } | ForEach-Object { [int]($_ -split '\|')[-1] }) }
 
 $start = Get-Location
-$tmp = Join-Path $env:TEMP ('sps-paste-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('sps-paste-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path (Join-Path $tmp 'Templates') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $tmp 'Logs') -Force | Out-Null
 Set-Location $tmp
@@ -185,6 +198,67 @@ try {
 	${function:Get-RecipientTypeName} = $savedTypeName
 	Assert ((IdxFirst $log 'threw ') -ge 0) "the run threw"
 	Assert (($log.IndexOf('lock') -ge 0) -and ($log.IndexOf('unlock') -ge 0) -and (IdxFirst $log 'close') -lt 0) "throw: locked, unlocked, never closed"
+
+	# ========== (a) 4 people x 22 shared mailboxes: counts + the add clock restarts after the checks ==========
+	Write-Host "(a) 4 people x 22 shared mailboxes: 26 lookups, 1 accepted-domain, 88+88 grants, reset after checks+popup"
+	$ppl = @('p1@contoso.com','p2@contoso.com','p3@contoso.com','p4@contoso.com')
+	$tg = @(1..22 | ForEach-Object { "m$_@contoso.com" })
+	$types = @{}
+	$types['p1@contoso.com'] = @{ Details='UserMailbox'; Type='UserMailbox' }
+	$types['p2@contoso.com'] = @{ Details='UserMailbox'; Type='UserMailbox' }
+	# p3 is really a distribution list, so the swap guard ASKS (answered No = continue). This keeps the
+	# "reset-after-popup" check non-vacuous while the 88-grant counts still hold (p3 is still added).
+	$types['p3@contoso.com'] = @{ Details='MailUniversalDistributionGroup'; Type='MailUniversalDistributionGroup' }
+	$types['p4@contoso.com'] = @{ Details='UserMailbox'; Type='UserMailbox' }
+	foreach ($t in $tg) { $types[$t] = @{ Details='SharedMailbox'; Type='UserMailbox' } }
+	$log = Run-Paste ($ppl -join "`n") ($tg -join "`n") 'add' 'Mailbox' $types $false
+	$grec = @($log | Where-Object { $_ -like 'getrecipient *' }).Count
+	$gacc = @($log | Where-Object { $_ -eq 'getaccepteddomain' }).Count
+	$addMbx = @($log | Where-Object { $_ -like 'start Add-MailboxPermission *' }).Count
+	$addSa  = @($log | Where-Object { $_ -like 'start Add-RecipientPermission *' }).Count
+	Assert ($grec -eq 26) "(a) Get-Recipient called exactly 26 times (4 people + 22 targets)" "got=$grec"
+	Assert ($gacc -eq 1) "(a) Get-AcceptedDomain called exactly once" "got=$gacc"
+	Assert ($addMbx -eq 88 -and $addSa -eq 88) "(a) Add-MailboxPermission and Add-RecipientPermission each 88 (one per pair)" "mbx=$addMbx sa=$addSa"
+	Assert ((IdxFirst $log 'confirm These look swapped') -ge 0) "(a) the swap confirm fired (p3 is a list)"
+	$lastRec = -1; for ($k=0;$k -lt $log.Count;$k++){ if ($log[$k] -like 'getrecipient *'){ $lastRec=$k } }
+	$lastConf = -1; for ($k=0;$k -lt $log.Count;$k++){ if ($log[$k] -like 'confirm *'){ $lastConf=$k } }
+	$lastReset = -1; for ($k=0;$k -lt $log.Count;$k++){ if ($log[$k] -eq 'reset'){ $lastReset=$k } }
+	$firstAdd = IdxFirst $log 'start Add-MailboxPermission '
+	Assert ($lastReset -gt $lastRec -and $lastReset -gt $lastConf -and $firstAdd -ge 0 -and $lastReset -lt $firstAdd) "(a) a Reset-Throughput comes after the last lookup + confirm and before the first add" "reset=$lastReset rec=$lastRec conf=$lastConf add=$firstAdd"
+	$preAdd = if ($firstAdd -ge 0) { @($log[0..([Math]::Max(0,$firstAdd-1))]) } else { @($log) }
+	$badDetail = @($preAdd | Where-Object { $_ -like 'pump *' } | Where-Object { (($_ -split '\|')[1]) -match 'each|left' }).Count
+	Assert ($badDetail -eq 0) "(a) no '~each' / '~left' readout appears before the first pair" "bad=$badDetail"
+
+	# ========== (b) Paste remove: Send As removal fails after Full Access removed -> failed, says so ==========
+	Write-Host "(b) Paste remove: a real Send As-removal error after Full Access removed => failed (never removed)"
+	$types = @{ 'x@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'm@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$script:FailCmd = 'Remove-RecipientPermission'; $script:FailMsg = 'the service is on fire'
+	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'remove' 'Mailbox' $types
+	$script:FailCmd = ''; $script:FailMsg = ''
+	Assert ((IdxFirst $log 'start Remove-MailboxPermission m@contoso.com ') -ge 0 -and (IdxFirst $log 'start Remove-RecipientPermission m@contoso.com ') -ge 0) "(b) both remove steps were attempted"
+	Assert ((IdxFirst $log 'pump Done: 1 failed|') -ge 0) "(b) the pair is counted failed, never removed"
+	Assert ((IdxFirst $log "Failed: *Full Access was removed, but Send As failed:*") -ge 0) "(b) the failed line says Full Access was removed"
+	Assert ((IdxFirst $log "Failed: *on fire*") -ge 0 -and ($log | Where-Object { $_ -like 'timing:*' -and $_ -match '@' }).Count -eq 0) "(b) timing lines never carry an address"
+
+	# ========== (c) Paste add: 'couldn't be found' on Send As is a FAILURE, not 'already there' ==========
+	Write-Host "(c) Paste add: Add-RecipientPermission 'couldn't be found' => failed, not noop"
+	$types = @{ 'x@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'm@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$script:FailCmd = 'Add-RecipientPermission'; $script:FailMsg = "the recipient couldn't be found"
+	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'add' 'Mailbox' $types
+	$script:FailCmd = ''; $script:FailMsg = ''
+	Assert ((IdxFirst $log 'pump Done: 1 failed|') -ge 0) "(c) 'couldn't be found' on an add is a failure (not 'already there')"
+	Assert ((IdxFirst $log "Failed: *Full Access was granted, but Send As failed:*") -ge 0) "(c) the failed line says Full Access was granted"
+
+	# ========== (i) Add All tenant gate: refuse before any lock / lookup / grant ==========
+	Write-Host "(i) Add All tenant gate: a tenant switch or signed-out state refuses before anything runs"
+	$types = @{ 'x@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'm@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'add' 'Mailbox' $types $false $true $true   # TenantBusy = $true
+	Assert ((IdxFirst $log 'getrecipient ') -lt 0) "(i) tenant switching: no lookup ran"
+	Assert ((IdxFirst $log 'start ') -lt 0) "(i) tenant switching: no grant cmdlet ran"
+	Assert ((IdxFirst $log 'lock') -lt 0) "(i) tenant switching: the window was never locked"
+	Assert ((IdxFirst $log 'popup ') -ge 0 -and (IdxFirst $log 'close') -lt 0) "(i) tenant switching: a notice shown, the list unchanged (not closed)"
+	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'add' 'Mailbox' $types $false $false $false   # signed out, not switching
+	Assert ((IdxFirst $log 'getrecipient ') -lt 0 -and (IdxFirst $log 'start ') -lt 0 -and (IdxFirst $log 'lock') -lt 0 -and (IdxFirst $log 'popup ') -ge 0) "(i) signed out: same refusal (no lookup, no grant, no lock, a notice)"
 }
 finally {
 	Set-Location $start

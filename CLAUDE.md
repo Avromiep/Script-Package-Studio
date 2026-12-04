@@ -3,6 +3,7 @@
 - A bulk action's summary must tell the truth. Counts come from real results, never attempts. Never say added, disabled, created or blocked when it wasn't.
 - A progress ETA / ~each readout measures only the work it predicts: start its clock after pre-checks and popups.
 - On an add, 'not found' is a failure, never 'already there'.
+- A lookup that feeds a disable or any other change is read-only and exact: one match for the current text, its confirmation expires when the text changes, and an AD or connection error is 'couldn't check', never 'not found'.
 - "Copy members from..." and anything like it is read-only until the user presses the action button: it only ever calls the read cmdlets, never grants or writes, and it is tied to the signed-in tenant at read time - refuse if a switch is mid-flight, and refuse to act on a copied list if the tenant changed since it was copied.
 - Reading who has access to a mailbox drops inherited rights, Deny entries, NT AUTHORITY\SELF and other system principals, and unresolved raw SIDs (orphans), through one shared filter - never grant from those.
 - Reading a list's or group's members never truncates silently (read one past the cap and refuse when it's too big), never auto-expands a nested group, and never tries to expand a dynamic distribution list.

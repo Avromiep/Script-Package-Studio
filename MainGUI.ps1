@@ -1,4 +1,4 @@
-﻿$version = "v3.4.12"
+﻿$version = "v3.4.13"
 # Script-Package GUI - WPF, styled with the BatchAV Studio design system.
 # All script logic and cmdlet calls are unchanged; only the UI layer moved
 # from WinForms to WPF (src/ui.ps1 + src/scripts*.ps1 + src/xaml/Styles.xaml).
@@ -2366,7 +2366,7 @@ if ($env:SP_SHOT) {
 		'dlg-remove-emailalias'  = { New-EmailAliasDialog -Title 'Remove-EmailAlias' -ActionText 'Remove Alias' -BulkText 'Remove Aliases' -CheckText 'Remove Incremental Aliases' }
 		'dlg-set-ntp'            = { New-SetNTPDialog }
 		'dlg-reset-mfa'          = { New-ResetMfaDialog }
-		'dlg-disable-accounts'   = { New-DisableAccountsDialog }
+		'dlg-disable-accounts'   = { $w = New-DisableAccountsDialog; $w.FindName('AdUserInput').Text = 'jsmith'; $st = $w.FindName('AdUserStatus'); if ($st) { $st.Text = 'Found: Jane Smith (jsmith)'; try { $st.Foreground = $script:StyleDict['SuccessBrush'] } catch {}; $st.Visibility = 'Visible' }; $w }
 		'dlg-remove-groups'      = { New-RemoveGroupsDialog }
 		'dlg-term-autoreply'     = { New-TermAutoReplyDialog 'user@contoso.com' }
 		'dlg-set-license'        = { New-SetLicenseDialog }

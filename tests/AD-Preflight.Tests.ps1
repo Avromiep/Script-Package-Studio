@@ -76,8 +76,8 @@ function Set-Mailbox { param($Identity, $Type, $ErrorAction) $script:Log.Add("se
 function Get-Mailbox { param($Identity, $ErrorAction) $script:Log.Add("get-mailbox $Identity"); [pscustomobject]@{} }
 function Disable-OneAd { param($username) $script:Log.Add("disable-onead $username") }
 function Disable-OneEmail { param($email) $script:Log.Add("disable-oneemail $email") }
-function Invoke-AddMemberPrompt { param($email) $script:Log.Add('addmember') }
-function Invoke-AutoReplyPrompt { param($email) $script:Log.Add('autoreply') }
+function Invoke-AddMemberPrompt { param($email, $BarFrom = -1, $BarTo = -1) $script:Log.Add('addmember'); return @{ Added = @(); Failed = @() } }
+function Invoke-AutoReplyPrompt { param($email) $script:Log.Add('autoreply'); return @{ State = 'Skipped'; Reason = '' } }
 function Lock-ScriptWindow($Window) { $script:Log.Add('lock') }
 function Unlock-ScriptWindow { $script:Log.Add('unlock') }
 function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:Log.Add("popup $Title") }
@@ -95,6 +95,15 @@ function Revoke-MgUserSignInSession { param($UserId) $script:Log.Add('mg-revoke'
 function Update-MgUser { param($UserId, $AccountEnabled) $script:Log.Add('mg-update') }
 function Remove-UserLicenses { param($User) $script:Log.Add('remove-lic') }
 function Clear-UserAuthMethods { param($User) $script:Log.Add('clear-mfa'); 0 }
+# v3.4.13 Terminate lookup / tenant-gate stand-ins (the lookup itself is exercised in TerminateLookup-Progress.Tests.ps1).
+$script:ResolveState = 'Found'; $script:ResolveSam = 'bob'
+function Resolve-AdUserForTerminate([string]$Text) {
+	$script:Log.Add("resolve $("$Text".Trim())")
+	if ($script:ResolveState -eq 'Found') { return @{ State = 'Found'; Sam = $script:ResolveSam; DisplayName = 'Bob B'; ViaAddress = $false; Message = "Found: Bob B ($($script:ResolveSam))" } }
+	return @{ State = $script:ResolveState; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "(mock $($script:ResolveState))" }
+}
+function Show-LookupLabel($r) { $script:Log.Add("label $($r.State)") }
+function Get-TermTenantStamp { return @{ Key = 'T'; Active = 'A'; Switching = $false } }   # "unchanged" by default
 
 foreach ($n in 'Confirm-ADAvailable','Get-ADUser','Disable-ADAccount','Set-Mailbox','Disable-OneAd','Disable-OneEmail','Test-SignedIn') {
 	$c = Get-Command $n -ErrorAction SilentlyContinue
@@ -106,6 +115,7 @@ function Reset([bool]$ADok = $true, [bool]$GetThrows = $false, [bool]$ADThrows =
 	$script:HostLog = [System.Collections.Generic.List[string]]::new()
 	$script:Threw = $false
 	$script:ADok = $ADok; $script:GetADUserThrows = $GetThrows; $script:ADThrows = $ADThrows; $script:DisableADMode = $DisableMode
+	$script:ResolveState = 'Found'; $script:ResolveSam = 'bob'
 	$progressBar1.Value = 0
 }
 # run a handler scriptblock with Write-Host captured and any throw caught. The real app runs with the
@@ -134,6 +144,10 @@ function Set-TermControls([bool]$ad, [bool]$email) {
 	$script:addMembersCheck = [pscustomobject]@{ IsChecked = $false }
 	$script:addAutoReplyCheck = [pscustomobject]@{ IsChecked = $false }
 	$script:form = [pscustomobject]@{}
+	# v3.4.13: a CONFIRMED stamp for 'bob' by default (so a single click proceeds, as after the user's first
+	# click). OpenTenant stays $null so the tenant gate is a no-op here (its own tests live elsewhere).
+	$script:adUserStatus = $null
+	$script:adCtx = [pscustomobject]@{ Stamp = @{ Text = 'bob'; Sam = 'bob' }; Suppress = $false; OpenTenant = $null }
 }
 
 # ================= (a) fails closed: the AD check THROWS -> nothing happens, throw is caught =================
@@ -215,8 +229,9 @@ try {
 	Write-Host "(c) Terminate single: user not found -> couldn't-find popup, no change"
 	Set-TermControls -ad $true -email $true
 	Reset -ADok $true -GetThrows $true
+	$script:ResolveState = 'NotFound'
 	Fire $sbTermSingle
-	Assert (Has $script:Log 'get-aduser bob') "the AD user was looked up"
+	Assert (Has $script:Log 'resolve bob') "the AD user was looked up (read-only lookup)"
 	Assert (Has $script:Log 'popup') "a couldn't-find notice was shown"
 	Assert (-not (Has $script:Log 'test-signedin')) "tenant NOT contacted after a missing user"
 	Assert (-not ($script:Log -contains 'lock')) "no lock"
@@ -420,7 +435,7 @@ foreach ($f in $files) {
 }
 # Frozen inventory (prefix-name matches include our own New-AD*/New-Add* helper calls - this list only has
 # to stay STABLE; any add/remove of an AD-touching function trips it so it gets re-reviewed).
-$expectedInv = @('<top>','Add-Contacts','Block-User','CreateADAccounts','CreateAccounts','Disable-OneAd','New-ADAccounts','New-ADAndEmailAccounts','OnBlockButtonClick','OnRunButtonClick','Set-ACLPermissions','Terminate-Disable-ADAndEmailAccounts','Test-ADModule')
+$expectedInv = @('<top>','Add-Contacts','Block-User','CreateADAccounts','CreateAccounts','Disable-OneAd','New-ADAccounts','New-ADAndEmailAccounts','OnBlockButtonClick','OnRunButtonClick','Resolve-AdUserForTerminate','Set-ACLPermissions','Terminate-Disable-ADAndEmailAccounts','Test-ADModule')
 $foundArr = @($found)
 $missing = @($expectedInv | Where-Object { $foundArr -notcontains $_ })
 $extra = @($foundArr | Where-Object { $expectedInv -notcontains $_ })

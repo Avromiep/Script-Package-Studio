@@ -1476,6 +1476,106 @@ function Confirm-ADAvailable {
 	return $false
 }
 
+# Read-only, EXACT Active Directory lookup for the Terminate dialog's "AD user" box (v3.4.13). Takes a
+# typed username OR a pasted email address, proves it maps to exactly one real account, and returns a
+# small result the dialog shows and that gates the disable. It NEVER changes anything: the only AD cmdlet
+# it calls is Get-ADUser (always -ErrorAction Stop, -ResultSetSize 2, an EXACT -Filter on SamAccountName /
+# UserPrincipalName / mail - never a wildcard, a fuzzy name search, an LDAP filter or -Identity). A
+# username that matches a DIFFERENT person than the pasted email is a Mismatch (nothing is confirmed); an
+# AD or connection error is Error ("Couldn't check AD"), never NotFound. Only the display name and
+# sAMAccountName ever leave this function - no DN, SID, GUID, UPN or mail. It also writes ONE fixed
+# transcript line per call ("AD lookup: found | not found | couldn't check"), with no identifier.
+# Returns @{ State; Sam; DisplayName; ViaAddress; Message }, State one of
+#   Found | NotFound | Ambiguous | Mismatch | Invalid | Unavailable | Error.
+function Resolve-AdUserForTerminate([string]$Text) {
+	$props = 'SamAccountName', 'DisplayName', 'UserPrincipalName', 'mail', 'proxyAddresses'
+	# single exit, so there's exactly one fixed transcript line per call and no identifier is logged
+	function Done($r) {
+		$w = switch ("$($r.State)") { 'Found' { 'found' } 'Error' { "couldn't check" } 'Unavailable' { "couldn't check" } default { 'not found' } }
+		Write-Host "AD lookup: $w"
+		return $r
+	}
+	# a value that could be a sAMAccountName: 1-20 chars, no surrounding space, no control chars, none of the
+	# illegal username characters, not a SID, not a GUID. NEVER trims a long value down to 20 - too long = not a name.
+	function Test-UsableSam([string]$v) {
+		if ($v.Length -lt 1 -or $v.Length -gt 20) { return $false }
+		if ($v -ne $v.Trim()) { return $false }
+		if ($v -match '[\x00-\x1f]') { return $false }
+		if ($v -match '[ "/\\\[\]:;|=,+*?<>@]') { return $false }
+		if ($v -match '^S-1-') { return $false }
+		if ($v -match '^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$') { return $false }
+		return $true
+	}
+	# one EXACT equals filter. Returns @{ Rows; Error }: Error is a thrown exception message (caller -> State=Error),
+	# Rows is 0..2 accounts (capped by -ResultSetSize 2). The single quote in a value is doubled for the filter. A
+	# scriptblock (not a nested function) so the only Get-ADUser call is attributed to Resolve-AdUserForTerminate.
+	$exactFilter = {
+		param([string]$Field, [string]$Value)
+		$esc = $Value -replace "'", "''"
+		try { return @{ Rows = @(Get-ADUser -Filter "$Field -eq '$esc'" -ResultSetSize 2 -Properties $props -ErrorAction Stop); Error = $null } }
+		catch { return @{ Rows = @(); Error = "$($_.Exception.Message)" } }
+	}
+	function New-FoundResult($u, [bool]$via) {
+		$nm = if ("$($u.DisplayName)".Trim()) { "$($u.DisplayName)" } else { "$($u.SamAccountName)" }
+		$m = "Found: $nm ($($u.SamAccountName))" + $(if ($via) { ' - matched by email address' } else { '' })
+		return @{ State = 'Found'; Sam = "$($u.SamAccountName)"; DisplayName = $nm; ViaAddress = $via; Message = $m }
+	}
+
+	$t = "$Text".Trim()
+	if (-not $t) { return (Done @{ State = 'Invalid'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = 'Enter a name, username or email.' }) }
+	if (-not (Test-ADModule)) { return (Done @{ State = 'Unavailable'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "Couldn't check AD: the Active Directory module isn't available on this computer." }) }
+
+	# Is the text a usable email address? EXACTLY one "@", both sides non-empty, no whitespace, no "=", no
+	# query-breaking characters, and not a distinguished name. Otherwise it must be a plain username.
+	$isEmail = $false
+	if ($t -match '@') {
+		if (($t -match '^[^\s@=]+@[^\s@=]+$') -and ($t -notmatch '[*()\\\[\]<>;:,"|?]') -and ($t -notmatch '^(CN|OU|DC)=')) { $isEmail = $true }
+		else { return (Done @{ State = 'Invalid'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "That isn't a valid email address." }) }
+	}
+
+	if (-not $isEmail) {
+		if (-not (Test-UsableSam $t)) { return (Done @{ State = 'Invalid'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "That isn't a valid username." }) }
+		$q = & $exactFilter 'SamAccountName' $t
+		if ($q.Error) { return (Done @{ State = 'Error'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "Couldn't check AD: $($q.Error)" }) }
+		if ($q.Rows.Count -eq 0) { return (Done @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" }) }
+		if ($q.Rows.Count -ge 2) { return (Done @{ State = 'Ambiguous'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "More than one AD user matched $t. Type the exact username." }) }
+		return (Done (New-FoundResult $q.Rows[0] $false))
+	}
+
+	# ---- email path ----
+	$namePart = $t.Substring(0, $t.IndexOf('@'))
+	$ranName = $false
+	if (Test-UsableSam $namePart) {
+		$ranName = $true
+		$q = & $exactFilter 'SamAccountName' $namePart
+		if ($q.Error) { return (Done @{ State = 'Error'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "Couldn't check AD: $($q.Error)" }) }
+		if ($q.Rows.Count -ge 2) { return (Done @{ State = 'Ambiguous'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "More than one AD user matched $namePart. Type the exact username." }) }
+		if ($q.Rows.Count -eq 1) {
+			$u = $q.Rows[0]
+			# the pasted address must equal THIS account's UPN, mail, or a proxyAddresses entry (case-insensitive;
+			# a leading "smtp:" of any case is stripped first). The raw "SMTP:..." string is never compared.
+			$addrs = [System.Collections.Generic.List[string]]::new()
+			if ("$($u.UserPrincipalName)".Trim()) { [void]$addrs.Add("$($u.UserPrincipalName)") }
+			if ("$($u.mail)".Trim()) { [void]$addrs.Add("$($u.mail)") }
+			foreach ($p in @($u.proxyAddresses)) { $ps = "$p"; if ($ps -match '^smtp:') { [void]$addrs.Add($ps.Substring(5)) } }
+			$match = $false
+			foreach ($a in $addrs) { if ([string]::Equals($a, $t, [System.StringComparison]::OrdinalIgnoreCase)) { $match = $true; break } }
+			if ($match) { return (Done (New-FoundResult $u $false)) }
+			$nm = if ("$($u.DisplayName)".Trim()) { "$($u.DisplayName)" } else { "$($u.SamAccountName)" }
+			return (Done @{ State = 'Mismatch'; Sam = ''; DisplayName = $nm; ViaAddress = $false; Message = "This username belongs to a different account: $nm ($($u.SamAccountName))" })
+		}
+		# 0 rows on the name -> fall through to the address lookups
+	}
+	foreach ($f in 'UserPrincipalName', 'mail') {
+		$q = & $exactFilter $f $t
+		if ($q.Error) { return (Done @{ State = 'Error'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "Couldn't check AD: $($q.Error)" }) }
+		if ($q.Rows.Count -ge 2) { return (Done @{ State = 'Ambiguous'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = 'More than one AD user has that email address.' }) }
+		if ($q.Rows.Count -eq 1) { return (Done (New-FoundResult $q.Rows[0] $true)) }
+	}
+	$nf = if ($ranName) { "No AD user with username $namePart" } else { 'No AD user with that email address' }
+	return (Done @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = $nf })
+}
+
 function Enable-ADUserAutocomplete($TextBox) {
 	if (-not $TextBox) { return }
 	if ($script:Settings -and $script:Settings.recipientSearch -eq $false) { return }

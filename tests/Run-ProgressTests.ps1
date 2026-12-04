@@ -1,9 +1,9 @@
-# Short runner for the live-progress / AD-preflight / mailbox-member tests. No Pester, no install, no tenant.
-# Runs all five test files and exits non-zero if ANY one fails.
+# Short runner for the live-progress / AD-preflight / mailbox-member / lookup tests. No Pester, no install, no tenant.
+# Runs all seven test files and exits non-zero if ANY one fails.
 #   pwsh -NoProfile -File tests\Run-ProgressTests.ps1
 $exe = (Get-Process -Id $PID).Path
 $rc = 0
-foreach ($t in 'Progress-Live.Tests.ps1', 'PasteList-Live.Tests.ps1', 'AD-Preflight.Tests.ps1', 'MailboxMember-Progress.Tests.ps1', 'TenantSearchIndex.Tests.ps1', 'CopyMembers.Tests.ps1') {
+foreach ($t in 'Progress-Live.Tests.ps1', 'PasteList-Live.Tests.ps1', 'AD-Preflight.Tests.ps1', 'MailboxMember-Progress.Tests.ps1', 'TenantSearchIndex.Tests.ps1', 'CopyMembers.Tests.ps1', 'TerminateLookup-Progress.Tests.ps1') {
 	Write-Host "=== $t ===" -ForegroundColor Cyan
 	& $exe -NoProfile -File (Join-Path $PSScriptRoot $t)
 	if ($LASTEXITCODE -ne 0) { $rc = 1 }

@@ -2093,11 +2093,12 @@ function New-DisableAccountsDialog {
 			<TextBlock Text="Single" Style="{DynamicResource H3}"/>
 			<Grid Margin="0,12,0,0">
 				<Grid.ColumnDefinitions><ColumnDefinition Width="90"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-				<Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+				<Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 				<TextBlock Text="Email" Style="{DynamicResource Dim}" VerticalAlignment="Center"/>
 				<TextBox x:Name="EmailInput" Grid.Column="1"/>
 				<TextBlock Text="AD user" Style="{DynamicResource Dim}" Grid.Row="1" VerticalAlignment="Center" Margin="0,8,0,0"/>
 				<TextBox x:Name="AdUserInput" Grid.Row="1" Grid.Column="1" Margin="0,8,0,0"/>
+				<TextBlock x:Name="AdUserStatus" Grid.Row="2" Grid.Column="1" Style="{DynamicResource Small}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed"/>
 			</Grid>
 			<StackPanel Orientation="Horizontal" Margin="0,12,0,0">
 				<CheckBox x:Name="BlockEmailCheck" Content="Block email" IsChecked="True"/>
@@ -2190,6 +2191,7 @@ function Terminate-Disable-ADAndEmailAccounts {
 
 	# Disable one on-prem AD account (idempotent - reports if already disabled).
 	function Disable-OneAd([string]$username) {
+		Set-ItemStatus "${username}: disabling the AD account"
 		Import-Module ActiveDirectory -ErrorAction Stop
 		$adUser = Get-ADUser -Identity $username -Properties Enabled -ErrorAction Stop
 		if ($adUser.Enabled -eq $false) { Write-Host "$username is already disabled in AD." -ForegroundColor Yellow; return }
@@ -2221,40 +2223,78 @@ function Terminate-Disable-ADAndEmailAccounts {
 		if ($critical.Count) { throw "the account may NOT be fully blocked - couldn't " + ($critical -join '; ') + ". Check it in the admin center." }
 	}
 
+	# Returns @{ State = Set | Skipped | Failed; Reason } so the caller can report the truth (a failed
+	# auto-reply reaches the "with errors" popup / the bulk failed list, and the Done text never claims it
+	# was set when it wasn't). Status is set to "setting the auto-reply" only after the dialog returns.
 	function Invoke-AutoReplyPrompt([string]$email) {
 		$d = New-TermAutoReplyDialog $email
 		[void]$d.ShowDialog()
 		$r = $d.Tag
-		if (-not $r.Skip) {
-			try {
-				if ($r.UseSchedule) { Set-MailboxAutoReplyConfiguration -Identity $email -AutoReplyState Scheduled -StartTime $r.Start -EndTime $r.End -InternalMessage $r.Internal -ExternalMessage $r.External -ExternalAudience All -Confirm:$false -ErrorAction Stop }
-				else { Set-MailboxAutoReplyConfiguration -Identity $email -AutoReplyState Enabled -InternalMessage $r.Internal -ExternalMessage $r.External -ExternalAudience All -Confirm:$false -ErrorAction Stop }
-				Write-Host "  set auto-reply for $email." -ForegroundColor Cyan
-			} catch { Write-Host "  couldn't set auto-reply: $($_.Exception.Message)" -ForegroundColor Yellow }
+		if ($r.Skip) { return @{ State = 'Skipped'; Reason = '' } }
+		Set-ItemStatus "${email}: setting the auto-reply"
+		try {
+			if ($r.UseSchedule) { Set-MailboxAutoReplyConfiguration -Identity $email -AutoReplyState Scheduled -StartTime $r.Start -EndTime $r.End -InternalMessage $r.Internal -ExternalMessage $r.External -ExternalAudience All -Confirm:$false -ErrorAction Stop }
+			else { Set-MailboxAutoReplyConfiguration -Identity $email -AutoReplyState Enabled -InternalMessage $r.Internal -ExternalMessage $r.External -ExternalAudience All -Confirm:$false -ErrorAction Stop }
+			Write-Host "  set auto-reply for $email." -ForegroundColor Cyan
+			return @{ State = 'Set'; Reason = '' }
+		} catch {
+			Write-Host "  couldn't set auto-reply: $($_.Exception.Message)" -ForegroundColor Yellow
+			return @{ State = 'Failed'; Reason = "$($_.Exception.Message)" }
 		}
 	}
 
 	# Focused prompt (owned by this dialog) to give someone access to the offboarded mailbox -
 	# grants FullAccess + SendAs, same as Block-User. Replaces reusing the whole Add-MailboxMember
 	# window (which opened behind this dialog and could be missed). Add several, then Done/close.
-	function Invoke-AddMemberPrompt([string]$email) {
-		# Add people ONE AT A TIME: type an address, click Add, and it re-asks for the next one while
-		# listing everyone added so far, until you click Done / Skip. (Pasting several at once still
-		# works, but the flow is one-at-a-time.) $addedAll is a List so the nested handler can append.
+	# Add people ONE AT A TIME: type an address, click Add, and it re-asks for the next one while listing
+	# the running added/failed tally, until you click Done / Skip. (Pasting several at once still works.)
+	# $BarFrom/$BarTo (>=0) drive the main progress bar across the people of one click (single run passes
+	# 50..90; the bulk run passes nothing and leaves the bar alone). Returns ONE object after ShowDialog:
+	#   @{ Added = <people both grants succeeded or were already there for>; Failed = @("person - reason") }.
+	# A person is Added only when BOTH Full Access and Send As succeeded (or were already there); a step
+	# that really failed makes the person Failed, with a reason that names what did work.
+	function Invoke-AddMemberPrompt([string]$email, [int]$BarFrom = -1, [int]$BarTo = -1) {
 		$addedAll = [System.Collections.Generic.List[string]]::new()
+		$failedAll = [System.Collections.Generic.List[string]]::new()
 		function OnTermAddMemberClick {
+			# C7: refuse to grant anything if a tenant switch is mid-flight or the tenant changed since this opened.
+			if ($adCtx -and $adCtx.OpenTenant) {
+				$g = Get-TermTenantStamp
+				if ($g.Switching) { Show-Notice 'Tenant switch in progress' 'A tenant switch is in progress - nothing was added. Wait for it to finish.' 'Warn'; return }
+				if ($g.Key -ne $adCtx.OpenTenant.Key -or $g.Active -ne $adCtx.OpenTenant.Active) { Show-Notice 'Tenant changed' 'The tenant changed since this window opened. Close it and open it again - nothing was added.' 'Warn'; return }
+			}
 			$names = @($addMemberBox.Text -split '[;,\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 			if (-not $names.Count) { return }
-			foreach ($who in $names) {
-				try {
-					Add-MailboxPermission -Identity $email -User $who -AccessRights FullAccess -InheritanceType All -AutoMapping $true -ErrorAction Stop | Out-Null
-					Add-RecipientPermission -Identity $email -Trustee $who -AccessRights SendAs -Confirm:$false -ErrorAction Stop | Out-Null
-					Write-Host "  gave $who access (FullAccess + SendAs) to $email." -ForegroundColor Cyan
-					if (-not ($addedAll -contains $who)) { [void]$addedAll.Add($who) }
-				} catch { Write-Host "  couldn't give $who access to $email`: $($_.Exception.Message)" -ForegroundColor Yellow }
-			}
+			$prevLock = $script:LockedWindow
+			Lock-ScriptWindow $d
+			try {
+				$n = $names.Count; $k = 0
+				foreach ($who in $names) {
+					$k++
+					Set-ItemStatus "Adding mailbox member $k of ${n}: $who"
+					if ($BarFrom -ge 0) { Set-LoopProgress ($k - 1) $n $BarFrom $BarTo }
+					# Each grant in its OWN try, so one failing step never hides the other's real outcome.
+					$fa = $false; $faErr = ''; $sa = $false; $saErr = ''
+					try { Add-MailboxPermission -Identity $email -User $who -AccessRights FullAccess -InheritanceType All -AutoMapping $true -ErrorAction Stop | Out-Null; $fa = $true }
+					catch { if (Test-HarmlessMemberError $_.Exception.Message 'add') { $fa = $true } else { $faErr = "$($_.Exception.Message)" } }
+					try { Add-RecipientPermission -Identity $email -Trustee $who -AccessRights SendAs -Confirm:$false -ErrorAction Stop | Out-Null; $sa = $true }
+					catch { if (Test-HarmlessMemberError $_.Exception.Message 'add') { $sa = $true } else { $saErr = "$($_.Exception.Message)" } }
+					if ($fa -and $sa) {
+						Write-Host "  gave $who access (FullAccess + SendAs) to $email." -ForegroundColor Cyan
+						if (-not ($addedAll -contains $who)) { [void]$addedAll.Add($who) }
+					} else {
+						$reason = if ($fa -and -not $sa) { "Full Access was granted, but Send As failed: $saErr" }
+							elseif ($sa -and -not $fa) { "Send As was granted, but Full Access failed: $faErr" }
+							else { "Full Access failed: $faErr" + $(if ($saErr) { "; Send As failed: $saErr" } else { '' }) }
+						Write-Host "  couldn't fully grant $who access to $email`: $reason" -ForegroundColor Yellow
+						[void]$failedAll.Add("$who - $reason")
+					}
+					if ($BarFrom -ge 0) { Set-LoopProgress $k $n $BarFrom $BarTo }
+				}
+			} finally { Unlock-ScriptWindow; $script:LockedWindow = $prevLock }
 			$addMemberBox.Text = ''
-			if ($addedAll.Count) { $addMemberHint.Text = "Added so far ($($addedAll.Count)): $($addedAll -join ', ').`nAdd the next person below, or click Done when you're finished." }
+			Set-ItemStatus "Mailbox members: $($addedAll.Count) added, $($failedAll.Count) failed. Add another person below, or click Done."
+			$addMemberHint.Text = "Mailbox members so far: $($addedAll.Count) added, $($failedAll.Count) failed.`nAdd the next person below, or click Done when you're finished."
 			try { $addMemberBox.Focus() } catch {}
 		}
 		$d = New-BlockAddMemberDialog
@@ -2266,6 +2306,59 @@ function Terminate-Disable-ADAndEmailAccounts {
 		$d.FindName('AddMemberBtn').Add_Click({ OnTermAddMemberClick })
 		$d.FindName('AddMemberDoneBtn').Add_Click({ $d.Close() })
 		[void]$d.ShowDialog()
+		return @{ Added = @($addedAll); Failed = @($failedAll) }
+	}
+
+	# --- v3.4.13: read-only, confirmed AD lookup for the "AD user" box (C1-C5, C7) ---
+	# $adCtx is the shared, MUTABLE lookup state (a pscustomobject, so the nested handlers mutate it by
+	# reference rather than making dead local copies):
+	#   Stamp      = @{ Text; Sam } once a lookup CONFIRMED the exact text in the box (else $null)
+	#   Suppress   = $true only while we replace the box text ourselves, so our own TextChanged doesn't clear the stamp
+	#   OpenTenant = the tenant snapshot from when this window opened (C7)
+	$adUserStatus = $null
+	$adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null }
+	$adLookupTimer = New-Object System.Windows.Threading.DispatcherTimer
+	$adLookupTimer.Interval = [TimeSpan]::FromMilliseconds(300)   # debounce a paste before the read-only lookup
+	# The signed-in tenant RIGHT NOW (a function, so a handler reads the real script scope). C7 compares this
+	# to $adCtx.OpenTenant to refuse email work after a tenant switch.
+	function Get-TermTenantStamp { return @{ Key = (Get-AcTenantKey); Active = "$($script:ActiveTenant.name)"; Switching = [bool]$script:TenantSwitching } }
+	# Show one lookup result under the AD user box, coloured by state. Guards a missing control (tests / SP_SHOT).
+	function Show-LookupLabel($r) {
+		if (-not $adUserStatus) { return }
+		$brush = switch ("$($r.State)") { 'Found' { 'SuccessBrush' } 'Error' { 'ErrorBrush' } 'Unavailable' { 'ErrorBrush' } default { 'WarnBrush' } }
+		try { $adUserStatus.Foreground = $script:StyleDict[$brush] } catch {}
+		$adUserStatus.Text = "$($r.Message)"
+		$adUserStatus.Visibility = 'Visible'
+	}
+	function Reset-LookupStamp {
+		$adCtx.Stamp = $null
+		if ($adUserStatus) { $adUserStatus.Text = ''; $adUserStatus.Visibility = 'Collapsed' }
+	}
+	# Run the read-only lookup for the CURRENT box text. $FromPaste: a Found email may replace the box with
+	# the sAMAccountName and SET the stamp; LostKeyboardFocus ($FromPaste $false) only ever updates the label.
+	# It never clicks Block, never disables, never opens a sub-dialog. A stale result (the box text changed
+	# while the lookup ran) is dropped - no label change, no stamp, no field replace.
+	function Invoke-AdLookup([bool]$FromPaste) {
+		$adLookupTimer.Stop()
+		if (-not ($blockAdCheck.IsChecked -eq $true)) { return }
+		$t = "$($adUserInput.Text)".Trim()
+		if (-not $t) { return }
+		if (Test-ScriptRunBusy $adUserInput) { return }
+		$r = Resolve-AdUserForTerminate $t
+		if ("$($adUserInput.Text)".Trim() -ne $t) { return }
+		Show-LookupLabel $r
+		if ("$($r.State)" -eq 'Found') {
+			if ($FromPaste) {
+				if ($r.ViaAddress -and "$($r.Sam)".Trim()) { $adCtx.Suppress = $true; $adUserInput.Text = "$($r.Sam)"; try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}; $adCtx.Suppress = $false }
+				$adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" }
+			}
+		} elseif ($FromPaste) { $adCtx.Stamp = $null }
+	}
+	function StartAdPasteTimer { if ($blockAdCheck.IsChecked -eq $true) { $adLookupTimer.Stop(); $adLookupTimer.Start() } }
+	function OnAdUserTextChanged {
+		if ($adCtx.Suppress) { return }
+		Reset-LookupStamp
+		if ($adLookupTimer.IsEnabled) { $adLookupTimer.Stop(); $adLookupTimer.Start() }   # a paste is pending: re-debounce to the latest text
 	}
 
 	function OnBlockButtonClick {
@@ -2274,25 +2367,68 @@ function Terminate-Disable-ADAndEmailAccounts {
 		if (-not ($blockEmail -or $blockAd)) { Show-Notice 'Nothing selected' 'Tick Block email and/or Block AD first.' 'Warn'; return }
 		if ($blockEmail -and -not $email) { Show-Notice 'Missing info' 'Enter the email to block.' 'Warn'; return }
 		if ($blockAd -and -not $adUser) { Show-Notice 'Missing info' 'Enter the AD username to block.' 'Warn'; return }
+		# C7: if Block email is ticked, refuse (before any change) when a tenant switch is mid-flight or the
+		# signed-in tenant changed since this window opened. The copied/typed AD name is irrelevant to this.
+		if ($blockEmail -and $adCtx -and $adCtx.OpenTenant) {
+			$g = Get-TermTenantStamp
+			if ($g.Switching) { Show-Notice 'Tenant switch in progress' 'A tenant switch is in progress. Wait for it to finish, then try again.' 'Warn'; return }
+			if ($g.Key -ne $adCtx.OpenTenant.Key -or $g.Active -ne $adCtx.OpenTenant.Active) { Show-Notice 'Tenant changed' 'The tenant changed since this window opened. Close it and open it again.' 'Warn'; return }
+		}
 		if ($blockAd -and -not (Confirm-ADAvailable)) { $progressBar1.Value = 0; return }
 		if ($blockAd) {
-			$errN = $Error.Count
-			try { $null = Get-ADUser -Identity $adUser -ErrorAction Stop }
-			catch { while ($Error.Count -gt $errN) { $Error.RemoveAt(0) }; Show-Notice "Couldn't find the AD user" "Couldn't find the AD user $adUser. Nothing was changed." 'Warn'; $progressBar1.Value = 0; return }
+			# C5: only a CONFIRMED exact match, re-verified here, lets the disable run. Without a current stamp
+			# for the exact text now in the box, we run the read-only lookup, show the result, and STOP - the
+			# user reads the name under "AD user" and clicks Block again. "Couldn't check AD" is never a disable.
+			$needCheck = (-not $adCtx -or -not $adCtx.Stamp -or "$($adCtx.Stamp.Text)" -ne $adUser)
+			if ($needCheck) {
+				$r = Resolve-AdUserForTerminate $adUser
+				Show-LookupLabel $r
+				if ("$($r.State)" -eq 'Found') {
+					if ($r.ViaAddress -and "$($r.Sam)".Trim()) { if ($adCtx) { $adCtx.Suppress = $true }; $adUserInput.Text = "$($r.Sam)"; if ($adCtx) { $adCtx.Suppress = $false } }
+					if ($adCtx) { $adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" } }
+					Show-Notice 'Check the name' 'Check the name shown under AD user, then click Block again.' 'Info'
+				} else {
+					if ($adCtx) { $adCtx.Stamp = $null }
+					$kind = if ("$($r.State)" -eq 'Error' -or "$($r.State)" -eq 'Unavailable') { 'Error' } else { 'Warn' }
+					Show-Notice "Couldn't confirm the AD user" "$($r.Message)" $kind
+				}
+				$progressBar1.Value = 0
+				return
+			}
+			# a current stamp exists: re-verify once more, it must still be Found with the same username
+			$r = Resolve-AdUserForTerminate $adCtx.Stamp.Text
+			Show-LookupLabel $r
+			if ("$($r.State)" -ne 'Found' -or "$($r.Sam)" -ne "$($adCtx.Stamp.Sam)") {
+				if ($adCtx) { $adCtx.Stamp = $null }
+				Show-Notice "Couldn't confirm the AD user" 'The AD user could not be confirmed. Check the name under AD user and click Block again.' 'Warn'
+				$progressBar1.Value = 0
+				return
+			}
 		}
 		if ($blockEmail -and -not (Test-SignedIn)) { Show-Notice 'Not connected' "Connect to the tenant first (top bar) to block email." 'Warn'; return }
 		$progressBar1.Value = 20
+		# Disable the CONFIRMED sAMAccountName, never the raw box text.
+		$adSam = if ($blockAd -and $adCtx -and $adCtx.Stamp) { "$($adCtx.Stamp.Sam)" } else { $adUser }
 		Lock-ScriptWindow $form
 		try {
 		$errors = @()
-		$didEmail = $false; $didAd = $false
-		if ($blockAd) { try { Disable-OneAd $adUser; $didAd = $true } catch { Write-Host "AD error for $adUser`: $($_.Exception.Message)" -ForegroundColor Red; $errors += "AD ($adUser): $($_.Exception.Message)" } }
+		$didEmail = $false; $didAd = $false; $memberNote = ''
+		if ($blockAd) { try { Disable-OneAd $adSam; $didAd = $true } catch { Write-Host "AD error for $adSam`: $($_.Exception.Message)" -ForegroundColor Red; $errors += "AD ($adSam): $($_.Exception.Message)" } }
 		$progressBar1.Value = 50
 		if ($blockEmail) {
 			try {
 				Disable-OneEmail $email
-				if ($addMembersCheck.IsChecked -eq $true) { Invoke-AddMemberPrompt $email }
-				if ($addAutoReplyCheck.IsChecked -eq $true) { Invoke-AutoReplyPrompt $email }
+				if ($addMembersCheck.IsChecked -eq $true) {
+					Set-ItemStatus "${email}: waiting for you to add mailbox members"
+					$mr = Invoke-AddMemberPrompt $email 50 90
+					if ($mr -and $mr.Failed -and $mr.Failed.Count) { foreach ($mf in $mr.Failed) { $errors += "Mailbox member ($email): $mf" } }
+					if ($mr -and $mr.Added -and $mr.Added.Count) { $memberNote = "$($mr.Added.Count) mailbox member(s) added" }
+				}
+				if ($addAutoReplyCheck.IsChecked -eq $true) {
+					Set-ItemStatus "${email}: waiting for you to set the auto-reply"
+					$ar = Invoke-AutoReplyPrompt $email
+					if ($ar -and "$($ar.State)" -eq 'Failed') { $errors += "Auto-reply ($email): $($ar.Reason)" }
+				}
 				Write-Host "Finished blocking $email." -ForegroundColor Cyan
 				$didEmail = $true
 			} catch { Write-Host "Email error for $email`: $($_.Exception.Message)" -ForegroundColor Red; $errors += "Email ($email): $($_.Exception.Message)" }
@@ -2300,9 +2436,10 @@ function Terminate-Disable-ADAndEmailAccounts {
 		# Report only what ACTUALLY succeeded, so a failed/skipped step never reads as "Blocked".
 		$doneParts = @()
 		if ($didEmail) { $doneParts += $email }
-		if ($didAd) { $doneParts += $adUser }
+		if ($didAd) { $doneParts += $adSam }
 		$done = @($doneParts | Where-Object { $_ }) -join ' / '
-		$doneText = if ($done -and $errors.Count) { "Done: blocked $done, with errors" } elseif ($done) { "Done: blocked $done" } elseif ($errors.Count) { 'Nothing was blocked' } else { 'Nothing to block' }
+		$memberTail = if ($memberNote) { ", $memberNote" } else { '' }
+		$doneText = if ($done -and $errors.Count) { "Done: blocked $done$memberTail, with errors" } elseif ($done) { "Done: blocked $done$memberTail" } elseif ($errors.Count) { 'Nothing was blocked' } else { 'Nothing to block' }
 		Complete-Progress $doneText
 		if ($done -and $errors.Count) { Show-Notice 'Finished with some errors' ("Blocked $done.`n`nBut:`n`n" + ($errors -join "`n")) 'Warn' }
 		elseif ($done) { Show-Notice 'Done' "Blocked $done." 'Info' }
@@ -2328,6 +2465,12 @@ function Terminate-Disable-ADAndEmailAccounts {
 		if (-not $rows.Count) { Show-Notice 'Empty template' 'The template has no rows.' 'Warn'; return }
 		$blockEmail = ($blockEmailCheck.IsChecked -eq $true); $blockAd = ($blockAdCheck.IsChecked -eq $true)
 		if (-not ($blockEmail -or $blockAd)) { Show-Notice 'Nothing selected' 'Tick Block email and/or Block AD first.' 'Warn'; return }
+		# C7: if Block email is ticked, refuse (before any row) when a tenant switch is mid-flight or the tenant changed.
+		if ($blockEmail -and $adCtx -and $adCtx.OpenTenant) {
+			$g = Get-TermTenantStamp
+			if ($g.Switching) { Show-Notice 'Tenant switch in progress' 'A tenant switch is in progress. Wait for it to finish, then try again.' 'Warn'; return }
+			if ($g.Key -ne $adCtx.OpenTenant.Key -or $g.Active -ne $adCtx.OpenTenant.Active) { Show-Notice 'Tenant changed' 'The tenant changed since this window opened. Close it and open it again.' 'Warn'; return }
+		}
 		if ($blockAd -and -not (Confirm-ADAvailable)) { return }
 		if ($blockEmail -and -not (Test-SignedIn)) { Show-Notice 'Not connected' "Connect to the tenant first (top bar) to block email." 'Warn'; return }
 		$done = [System.Collections.Generic.List[string]]::new()
@@ -2346,11 +2489,26 @@ function Terminate-Disable-ADAndEmailAccounts {
 				# Track whether this row actually DID anything, so a row with nothing to do (e.g. only a
 				# username but Block AD is off/unavailable) isn't reported as "Disabled".
 				$ran = $false
-				if ($blockAd -and $u) { Disable-OneAd $u; $ran = $true }
+				if ($blockAd -and $u) {
+					# C6: the bulk Username is the plain-username path only - no @, no email->username strip, no
+					# UPN/mail fallback. A bad/unknown/ambiguous username fails the WHOLE row (its email part
+					# doesn't run), caught below exactly like a Disable-OneAd throw, and the run continues.
+					if ($u -match '@') { throw 'Username cannot be an email in the bulk file' }
+					$rr = Resolve-AdUserForTerminate $u
+					if ("$($rr.State)" -ne 'Found') { throw "$($rr.Message)" }
+					Disable-OneAd $rr.Sam
+					$ran = $true
+				}
 				if ($blockEmail -and $e) {
 					Disable-OneEmail $e
-					if ($addMembersCheck.IsChecked -eq $true) { Invoke-AddMemberPrompt $e }
-					if ($addAutoReplyCheck.IsChecked -eq $true) { Invoke-AutoReplyPrompt $e }
+					if ($addMembersCheck.IsChecked -eq $true) {
+						$mr = Invoke-AddMemberPrompt $e
+						if ($mr -and $mr.Failed) { foreach ($mf in $mr.Failed) { $failed.Add("$who - mailbox member: $mf") } }
+					}
+					if ($addAutoReplyCheck.IsChecked -eq $true) {
+						$ar = Invoke-AutoReplyPrompt $e
+						if ($ar -and "$($ar.State)" -eq 'Failed') { $failed.Add("$who - auto-reply: $($ar.Reason)") }
+					}
 					$ran = $true
 				}
 				if ($ran) { $done.Add($who) }
@@ -2366,6 +2524,15 @@ function Terminate-Disable-ADAndEmailAccounts {
 	$emailInput = $form.FindName('EmailInput')
 	$adUserInput = $form.FindName('AdUserInput')
 	Enable-ADUserAutocomplete $adUserInput
+	# v3.4.13: confirmed, read-only AD lookup for the AD user box. Lookup runs on PASTE (debounced ~300ms)
+	# and on focus loss only - never per keystroke. Typing clears any confirmation; the Block click re-checks.
+	$adUserStatus = $form.FindName('AdUserStatus')
+	Set-FieldWatermark $adUserInput 'Name, username or email'   # C2: override the autocomplete's watermark in this dialog
+	$adCtx.OpenTenant = Get-TermTenantStamp                     # C7: snapshot the tenant at open
+	[System.Windows.DataObject]::AddPastingHandler($adUserInput, [System.Windows.DataObjectPastingEventHandler] { param($s, $e) StartAdPasteTimer })
+	$adLookupTimer.Add_Tick({ Invoke-AdLookup $true })
+	$adUserInput.Add_TextChanged({ OnAdUserTextChanged })
+	$adUserInput.Add_LostKeyboardFocus({ Invoke-AdLookup $false })
 	Enable-RecipientAutocomplete $emailInput 'Mailbox'
 	$blockEmailCheck = $form.FindName('BlockEmailCheck')
 	$blockAdCheck = $form.FindName('BlockAdCheck')
@@ -2375,7 +2542,7 @@ function Terminate-Disable-ADAndEmailAccounts {
 	$blockEmailCheck.Add_Checked({ $emailInput.IsEnabled = $true; $addMembersCheck.IsEnabled = $true; $addAutoReplyCheck.IsEnabled = $true })
 	$blockEmailCheck.Add_Unchecked({ $emailInput.IsEnabled = $false; $addMembersCheck.IsEnabled = $false; $addAutoReplyCheck.IsEnabled = $false })
 	$blockAdCheck.Add_Checked({ $adUserInput.IsEnabled = $true })
-	$blockAdCheck.Add_Unchecked({ $adUserInput.IsEnabled = $false })
+	$blockAdCheck.Add_Unchecked({ $adUserInput.IsEnabled = $false; Reset-LookupStamp })   # C4: unticking clears any confirmation
 	$form.FindName('BlockBtn').Add_Click({ OnBlockButtonClick })
 	$form.FindName('OpenTemplateBtn').Add_Click({ OnOpenTemplateButtonClick })
 	$form.FindName('DisableBulkBtn').Add_Click({ OnDisableBulkButtonClick })

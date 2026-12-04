@@ -405,10 +405,16 @@ function Format-AcMatches($Rows, [string]$Prefer, [int]$Max, [string]$Term = '')
 function Get-RecipientMatches([string]$Term, [string]$Prefer = 'Any', [int]$Max = 10) {
 	$Term = "$Term".Trim()
 	if ($Term.Length -lt 2) { return @() }
+	# Never serve matches while a tenant switch is mid-flight or when we're not really signed in - a
+	# leftover connection could otherwise return the PREVIOUS tenant's people. Return before any
+	# Get-ConnectionInformation / cache read / Get-Recipient. (Test-SignedIn uses Get-MgContext, not EXO.)
+	if ($script:TenantSwitching) { return @() }
+	if (-not (Test-SignedIn)) { return @() }
 	$conn = $null
 	try { $conn = @(Get-ConnectionInformation -ErrorAction SilentlyContinue)[0] } catch { return @() }
-	if (-not $conn) { return @() }
+	if (-not $conn) { return @() }   # no live EXO connection (empty live key) - refuse, same as a switch
 	$tid = "$($conn.TenantId)"
+	if (-not $tid) { return @() }
 	$rows = Get-AcCacheNarrow $Term $tid
 	if ($null -eq $rows) {
 		$raw = @()
@@ -805,6 +811,10 @@ function Reset-AcWorker {
 # Ensure a worker exists + is connecting/connected for the CURRENT tenant. Never blocks. Returns
 # 'ready' | 'connecting' | 'off' (flag off / not connected / EXO cmdlet missing / setup failed).
 function Step-AcWorker {
+	# Mid-switch: never create, EndInvoke, or mark a worker ready - a leftover worker belongs to the OLD
+	# tenant. 'wait' (not 'off') keeps the warm-up timer polling so the NEW tenant's worker starts once
+	# the switch clears; the key-mismatch reset below then drops any worker that doesn't match the live key.
+	if ($script:TenantSwitching) { return 'wait' }
 	if ($env:SP_TEST -or $env:SP_SHOT) { return 'off' }   # never spin a real worker in test/shot runs
 	if (-not ($script:Settings -and $script:Settings.bgSearch)) { return 'off' }
 	# Gate on the MODULE being present (Connect-ExchangeOnline), NOT on Get-EXORecipient in THIS
@@ -867,6 +877,11 @@ function Step-AcWorker {
 # called by Step-AcSearch with the finished matches. No-op unless the worker is ready.
 function Request-AcSearch([string]$Term, [string]$Prefer, [int]$Max, [scriptblock]$Render) {
 	if (-not ($script:AcWorker -and $script:AcWorker.Ready)) { return }
+	# Only query for the LIVE tenant. Refuse if the live key is empty, a switch is in progress, we're
+	# not signed in, or the worker belongs to a different tenant than the live one. Stamp the live key
+	# on the query so Step-AcSearch can drop a result whose tenant changed while it was in flight.
+	$live = Get-AcTenantKey
+	if ((-not $live) -or $script:TenantSwitching -or (-not (Test-SignedIn)) -or ($script:AcWorker.Key -ne $live)) { return }
 	if ($script:AcQ) { try { $script:AcQ.PS.Stop() } catch {}; try { $script:AcQ.PS.Dispose() } catch {}; $script:AcQ = $null }
 	$script:AcQGen++
 	$safe = $Term -replace "'", "''"
@@ -878,7 +893,7 @@ function Request-AcSearch([string]$Term, [string]$Prefer, [int]$Max, [scriptbloc
 			$(if (Get-Command Get-EXORecipient -ErrorAction SilentlyContinue) { Get-EXORecipient -Filter $filter -Properties DisplayName, PrimarySmtpAddress, Alias, RecipientTypeDetails -ResultSize $max -ErrorAction Stop } else { Get-Recipient -Anr $term -ResultSize $max -ErrorAction Stop }) |
 				Select-Object DisplayName, PrimarySmtpAddress, Alias, RecipientTypeDetails
 		}).AddParameters(@{ filter = $filter; term = $Term; max = $Max }) | Out-Null
-		$script:AcQ = @{ PS = $ps; Async = $ps.BeginInvoke(); Gen = $script:AcQGen; Render = $Render; Term = $Term; Prefer = $Prefer; Max = $Max }
+		$script:AcQ = @{ PS = $ps; Async = $ps.BeginInvoke(); Gen = $script:AcQGen; Render = $Render; Term = $Term; Prefer = $Prefer; Max = $Max; Stamp = $live }
 	} catch { $script:AcQ = $null }
 }
 # Poll hook (called from a UI DispatcherTimer): if the in-flight query finished, project+cache its
@@ -891,11 +906,20 @@ function Step-AcSearch {
 	$failed = $false; $raw = @()
 	try { $raw = @($q.PS.EndInvoke($q.Async)) } catch { $failed = $true }
 	try { $q.PS.Dispose() } catch {}
+	# Drop a result whose tenant is no longer live (a switch finished/started, a sign-out, or the key
+	# moved since this query was stamped): no prefix-cache write, no Render. A broken worker still gets
+	# reset so the next tenant rebuilds cleanly.
+	$live = ''
+	try { $live = Get-AcTenantKey } catch {}
+	if ($script:TenantSwitching -or (-not (Test-SignedIn)) -or (-not $live) -or ($live -ne $q.Stamp)) {
+		if ($failed) { try { Reset-AcWorker } catch {} }
+		return
+	}
 	if ($failed) {
 		Reset-AcWorker
-		$matches = @(Get-RecipientMatches $q.Term $q.Prefer $q.Max)   # sync fallback for this term
+		$matches = @(Get-RecipientMatches $q.Term $q.Prefer $q.Max)   # sync fallback for this term (itself guarded)
 	} else {
-		$tid = ((Get-AcTenantKey) -split '\|')[0]   # tenantId segment, for the prefix cache
+		$tid = ($live -split '\|')[0]   # tenantId segment, for the prefix cache
 		$rows = ConvertTo-AcRows $raw $q.Term $tid $q.Max
 		$matches = Format-AcMatches $rows $q.Prefer $q.Max $q.Term
 	}
@@ -915,6 +939,10 @@ $script:AcIndexCap   = 5000
 function Clear-AcIndex {
 	if ($script:AcIndexPS) { try { $script:AcIndexPS.Stop() } catch {}; try { $script:AcIndexPS.Dispose() } catch {} }
 	$script:AcIndexPS = $null; $script:AcIndexAsync = $null; $script:AcIndex = $null; $script:AcIndexKey = ''
+	# The live-search prefix cache belongs to the same tenant as the index, so drop it here too (this
+	# runs from Reset-AcWorker at a switch/sign-out). Otherwise it would survive and narrow the next
+	# tenant's typing against the old tenant's rows.
+	$script:AcAnchorTerm = ''; $script:AcAnchorRows = @(); $script:AcAnchorTenant = ''
 }
 function Test-AcIndexSettled { return [bool](-not $script:AcIndexAsync) }
 # Kick off the background bulk load (once per tenant) on the connected worker.
@@ -945,6 +973,15 @@ function Step-AcIndex {
 	try { $raw = @($script:AcIndexPS.EndInvoke($script:AcIndexAsync)) } catch { $ok = $false }
 	try { $script:AcIndexPS.Dispose() } catch {}
 	$script:AcIndexPS = $null; $script:AcIndexAsync = $null
+	# Drop a load that finished after a switch/sign-out: if we're switching, the live key is empty, or
+	# it no longer matches the key this load was started for, throw the rows away (and the prefix cache)
+	# rather than fill the index with the previous tenant's people.
+	$liveKey = ''
+	try { $liveKey = Get-AcTenantKey } catch {}
+	if ($script:TenantSwitching -or (-not $liveKey) -or ($liveKey -ne $script:AcIndexKey)) {
+		try { Clear-AcIndex } catch {}
+		return
+	}
 	if ($ok -and $raw.Count -gt 0 -and $raw.Count -lt $script:AcIndexCap) {
 		$rows = @(foreach ($r in $raw) {
 			[pscustomobject]@{ Name = "$($r.DisplayName)"; Email = "$($r.PrimarySmtpAddress)"; Alias = "$($r.Alias)"; Rtd = "$($r.RecipientTypeDetails)"; Label = Get-RecipientTypeLabel "$($r.RecipientTypeDetails)" }
@@ -959,7 +996,14 @@ function Step-AcIndex {
 # Is a usable recipient index loaded for the CURRENT tenant? When true, searches are instant and
 # can start from a single character (no network cost); when false the live search needs >=2 chars.
 function Test-AcHasIndex {
-	return [bool]($script:AcIndex -and $script:AcWorker -and $script:AcWorker.Ready -and $script:AcIndexKey -eq $script:AcWorker.Key)
+	# The index is usable ONLY for the live signed-in tenant. Refuse while switching, when not signed
+	# in, or when the live key is empty or doesn't match the index's key (a leftover index from a
+	# previous tenant must never be served).
+	if ($script:TenantSwitching) { return $false }
+	if (-not (Test-SignedIn)) { return $false }
+	$live = Get-AcTenantKey
+	if (-not $live) { return $false }
+	return [bool]($script:AcIndex -and $script:AcWorker -and $script:AcWorker.Ready -and $script:AcIndexKey -eq $script:AcWorker.Key -and $script:AcIndexKey -eq $live)
 }
 # Still warming up (connecting or indexing) - NOT yet ready and NOT decided-as-live. Used to show
 # the same "Preparing tenant search..." loading indicator inside a recipient dialog's dropdown, so

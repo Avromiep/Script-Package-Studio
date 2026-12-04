@@ -1,4 +1,4 @@
-﻿$version = "v3.4.10"
+﻿$version = "v3.4.11"
 # Script-Package GUI - WPF, styled with the BatchAV Studio design system.
 # All script logic and cmdlet calls are unchanged; only the UI layer moved
 # from WinForms to WPF (src/ui.ps1 + src/scripts*.ps1 + src/xaml/Styles.xaml).
@@ -1114,10 +1114,14 @@ function Connect-Exo([string]$Upn) {
 # silent; otherwise Microsoft's normal auth prompt appears (usually one click
 # thanks to browser SSO).
 function Connect-Tenant($Tenant) {
-	if (-not $Tenant) { return }
+	# Clear the flag on the empty-tenant return too: a DEFERRED Connect-Tenant $null (from the combo's
+	# saved-tenant branch, which sets the flag before deferring) would otherwise leave it stuck true
+	# and refuse every script.
+	if (-not $Tenant) { $script:TenantSwitching = $false; return }
 	if (-not (Confirm-RequiredModules)) { Update-TenantCombo; $script:TenantSwitching = $false; return }
 	try { Confirm-GraphPinReady } catch {}   # load the pinned (browser sign-in) Graph before connecting
 	$script:TenantSwitching = $true
+	try { Reset-AcWorker } catch {}   # drop the OLD tenant's search worker + index + prefix cache at switch start
 	# Clear the active tenant up front: nothing counts as connected until the switch FULLY succeeds
 	# (both Graph AND Exchange). So a failed or half-finished switch can't leave the PREVIOUS tenant
 	# marked active - which, with Test-SignedIn tied to it, would let scripts run against the old
@@ -1188,9 +1192,12 @@ function Connect-Tenant($Tenant) {
 
 # Interactive sign-in to a new account/tenant; saves it as a profile
 function Add-TenantSignIn {
-	if (-not (Confirm-RequiredModules)) { return }
+	# Clear the flag on the modules-missing return: the combo's "+ Add a tenant" branch sets the flag
+	# before deferring to here, so without this it would stay stuck true and refuse every script.
+	if (-not (Confirm-RequiredModules)) { $script:TenantSwitching = $false; return }
 	try { Confirm-GraphPinReady } catch {}   # load the pinned (browser sign-in) Graph before connecting
 	$script:TenantSwitching = $true
+	try { Reset-AcWorker } catch {}   # drop the OLD tenant's search worker + index + prefix cache at switch start
 	# Clear the active tenant up front (same as Connect-Tenant): "+ Add a tenant" can be used while
 	# connected, and if Exchange fails after Graph signs into the NEW account, the old tenant must not
 	# stay marked active - that would let scripts run against the new tenant while the bar names the old.
@@ -1629,6 +1636,11 @@ $script:UI.TenantCombo.Add_SelectionChanged({ param($s, $e)
 		$script:SuppressTenantEvents = $true
 		$s.SelectedIndex = if ($script:ActiveTenant) { $script:Tenants.IndexOf($script:ActiveTenant) } else { -1 }
 		$script:SuppressTenantEvents = $false
+		# Mark the switch started and drop the old tenant's search worker/index/cache BEFORE the 250ms
+		# defer, same as the saved-tenant branch below. Add-TenantSignIn sets the flag again and clears
+		# it in its finally (and clears it on the modules-missing return).
+		$script:TenantSwitching = $true
+		try { Reset-AcWorker } catch {}
 		Start-DeferredSignIn { Add-TenantSignIn }
 		return
 	}
@@ -1642,6 +1654,7 @@ $script:UI.TenantCombo.Add_SelectionChanged({ param($s, $e)
 		Set-SignState $false "Not connected - switching to $($tenant.name)..."
 		Set-ConnectingButton
 		$script:TenantSwitching = $true
+		try { Reset-AcWorker } catch {}   # drop the OLD tenant's search worker + index + prefix cache before the deferred connect
 		Start-DeferredSignIn ({ Connect-Tenant $tenant }.GetNewClosure())
 	}
 })

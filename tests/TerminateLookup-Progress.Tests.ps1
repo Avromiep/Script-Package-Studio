@@ -35,10 +35,11 @@ $resolveFn = Fn $uiast 'Resolve-AdUserForTerminate'
 $harmlessFn = Fn $s1ast 'Test-HarmlessMemberError'
 $disableOneAdFn = Fn $s2ast 'Disable-OneAd'
 $autoReplyFn = Fn $s2ast 'Invoke-AutoReplyPrompt'
+$invokeLookupFn = Fn $s2ast 'Invoke-AdLookup'
 $astSingle = HandlerAst $s2ast 'OnBlockButtonClick' 'Disable-OneEmail $email'
 $astBulk = HandlerAst $s2ast 'OnDisableBulkButtonClick' 'Import-Csv $csv'
 $astMember = Fn $s2ast 'OnTermAddMemberClick'
-foreach ($p in @(@{N='Resolve-AdUserForTerminate';A=$resolveFn},@{N='Test-HarmlessMemberError';A=$harmlessFn},@{N='Disable-OneAd';A=$disableOneAdFn},@{N='Invoke-AutoReplyPrompt';A=$autoReplyFn},@{N='OnBlockButtonClick single';A=$astSingle},@{N='OnDisableBulkButtonClick';A=$astBulk},@{N='OnTermAddMemberClick';A=$astMember})) {
+foreach ($p in @(@{N='Resolve-AdUserForTerminate';A=$resolveFn},@{N='Test-HarmlessMemberError';A=$harmlessFn},@{N='Disable-OneAd';A=$disableOneAdFn},@{N='Invoke-AutoReplyPrompt';A=$autoReplyFn},@{N='Invoke-AdLookup';A=$invokeLookupFn},@{N='OnBlockButtonClick single';A=$astSingle},@{N='OnDisableBulkButtonClick';A=$astBulk},@{N='OnTermAddMemberClick';A=$astMember})) {
 	if (-not $p.A) { Write-Host "  FAIL  could not extract: $($p.N)" -ForegroundColor Red; exit 1 }
 }
 
@@ -196,6 +197,7 @@ function Confirm-ADAvailable { return $true }
 function Test-SignedIn { return $true }
 function Get-TermTenantStamp { return $script:TenantNow }
 function Show-LookupLabel($r) { $script:Order.Add("label $($r.State)") }
+function Reset-LookupStamp { if ($script:adCtx) { $script:adCtx.Stamp = $null }; if ($script:adUserStatus) { $script:adUserStatus.Text = ''; $script:adUserStatus.Visibility = 'Collapsed' } }
 function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }
 function Disable-OneAd { param($username) $script:Order.Add("disable-onead $username") }
 function Disable-OneEmail { param($email) $script:Order.Add("disable-oneemail $email"); Set-ItemStatus "${email}: removing MFA methods" }
@@ -465,6 +467,152 @@ try {
 	Assert ($sum -eq 'summary done=1 failed=4') "the summary counts are real: 1 done, 4 failed" "got=$sum"
 }
 finally { Set-Location $start; Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ===================================================================================================
+#  PART D - v3.4.14: the AD confirm stamp is cleared after EVERY Block run (C1); a pasted email that
+#  resolves becomes the sAMAccountName, not only when found via an address (C4).
+# ===================================================================================================
+Write-Host ""
+Write-Host "PART D (v3.4.14): the confirm stamp clears after every run; a pasted email becomes the username"
+
+# fresh, isolated handler mocks with throw flags so a run can fail partway on purpose
+$script:DisAdThrow = $false; $script:DisEmailThrow = $false; $script:NoticeThrow = $false
+function Disable-OneAd { param($username) $script:Order.Add("disable-onead $username"); if ($script:DisAdThrow) { throw 'ad boom' } }
+function Disable-OneEmail { param($email) $script:Order.Add("disable-oneemail $email"); if ($script:DisEmailThrow) { throw 'email boom' } }
+function Invoke-AddMemberPrompt { param($email, $BarFrom = -1, $BarTo = -1) return @{ Added = @(); Failed = @() } }
+function Invoke-AutoReplyPrompt { param($email) return @{ State = 'Skipped'; Reason = '' } }
+function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }
+function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:Order.Add("popup $Title"); if ($script:NoticeThrow) { throw 'notice boom' } }
+function Test-ScriptRunBusy { param($ctl) return $false }
+# clear only the transient logs, keeping $adCtx / $adUserInput / $ResolveMap so a second click sees the first click's state
+function ClearLogs { $script:Order = [System.Collections.Generic.List[string]]::new(); $script:HostLog = [System.Collections.Generic.List[string]]::new(); $script:Bar = [System.Collections.Generic.List[int]]::new(); $script:LockLog = [System.Collections.Generic.List[string]]::new(); $script:Threw = $false; $script:LockThrow = $false; $progressBar1.Value = 0 }
+function FoundRes($sam) { @{ State = 'Found'; Sam = $sam; DisplayName = "D $sam"; ViaAddress = $false; Message = "Found: D $sam ($sam)" } }
+
+# ---- (va) a current stamp disables once; the run then clears the stamp, so a second click only re-checks ----
+Write-Host "(va) a completed Block-AD run clears the confirm stamp; a second click disables nothing"
+ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
+Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }
+Fire $sbSingle
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead bob' }).Count -eq 1) "(va) the first click disables the confirmed sam once"
+Assert ($null -eq $script:adCtx.Stamp) "(va) the confirm stamp is cleared after the run (C1)"
+ClearLogs
+Fire $sbSingle
+Assert (-not (Has $script:Order 'disable-onead')) "(va) a second click with no edit disables no AD account"
+Assert (-not (Has $script:Order 'disable-oneemail')) "(va) a second click disables no mailbox"
+Assert (Has $script:Order 'resolve bob') "(va) the second click ran a fresh lookup"
+Assert (Has $script:Order 'popup Check the name') "(va) the second click took the 'Check the name' path"
+
+# ---- (vb) Block email + AD: after a completed run, a second click does no email work and takes no lock ----
+Write-Host "(vb) Block email+AD: after a run, a second click disables no mailbox and takes no lock"
+ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
+Set-SingleControls -ad $true -email $true -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }
+Fire $sbSingle
+Assert (Has $script:Order 'disable-onead bob') "(vb) the first click disables AD"
+Assert (Has $script:Order 'disable-oneemail bob@contoso.com') "(vb) the first click disables the mailbox"
+Assert ($null -eq $script:adCtx.Stamp) "(vb) the stamp is cleared after the run"
+ClearLogs
+Fire $sbSingle
+Assert (-not (Has $script:Order 'disable-oneemail')) "(vb) a second click makes no Disable-OneEmail call"
+Assert ($script:LockLog.Count -eq 0) "(vb) a second click takes no lock (it stops at 'Check the name')"
+
+# ---- (vc) a run that throws partway still clears the stamp and still unlocks ----
+Write-Host "(vc) a run that throws partway still clears the stamp and still unlocks"
+ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
+Set-SingleControls -ad $true -email $true -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }
+$script:DisEmailThrow = $true; Fire $sbSingle; $script:DisEmailThrow = $false
+Assert ($null -eq $script:adCtx.Stamp) "(vc) stamp cleared after a run where Disable-OneEmail throws"
+Assert (Has $script:LockLog 'unlock') "(vc) Unlock ran despite the email throw"
+ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
+Set-SingleControls -ad $true -email $true -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }
+$script:DisAdThrow = $true; Fire $sbSingle; $script:DisAdThrow = $false
+Assert ($null -eq $script:adCtx.Stamp) "(vc) stamp cleared after a run where Disable-OneAd throws"
+Assert (Has $script:LockLog 'unlock') "(vc) Unlock ran despite the AD throw"
+
+# ---- (vc2) a Show-Notice throw inside the try after a run still clears the stamp and still unlocks ----
+Write-Host "(vc2) a notice throw inside the try after a run still clears the stamp and still unlocks"
+ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
+Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }
+$script:NoticeThrow = $true; Fire $sbSingle; $script:NoticeThrow = $false
+Assert ($script:Threw) "(vc2) the notice throw propagated out of the handler"
+Assert ($null -eq $script:adCtx.Stamp) "(vc2) the stamp is still cleared when a notice throws after the run"
+Assert (Has $script:LockLog 'unlock') "(vc2) Unlock still ran"
+
+# ---- (vd) after the reset, a fresh two-click confirmation works again ----
+Write-Host "(vd) after the reset, a fresh confirmation (click, then click again) disables once"
+ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
+Set-SingleControls -ad $true -email $false -adText 'bob'   # no stamp
+Fire $sbSingle
+Assert (-not (Has $script:Order 'disable-onead')) "(vd) the first click only confirms, it disables nothing"
+Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Sam -eq 'bob') "(vd) the first click sets a fresh stamp"
+ClearLogs
+Fire $sbSingle
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead bob' }).Count -eq 1) "(vd) the second click disables once"
+Assert ($null -eq $script:adCtx.Stamp) "(vd) that run clears the stamp again"
+
+# ---- (ve) the bulk handler never touches the confirm stamp ----
+Write-Host "(ve) the bulk handler never reads or writes the confirm stamp"
+Assert ($astBulk.Extent.Text -notmatch '\$adCtx\.Stamp') "(ve) OnDisableBulkButtonClick makes 0 reads/writes of `$adCtx.Stamp"
+
+# ---- (vf) C4 via the REAL Invoke-AdLookup: a Found pasted email becomes the username; a Mismatch leaves it ----
+Write-Host "(vf) C4: a pasted email that resolves is rewritten to the sAMAccountName (not only ViaAddress)"
+Remove-Item function:Resolve-AdUserForTerminate -ErrorAction SilentlyContinue
+function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }
+. ([scriptblock]::Create($invokeLookupFn.Extent.Text))
+function Set-LookupControls([string]$boxText) {
+	$script:Order = [System.Collections.Generic.List[string]]::new()
+	$script:adUserInput = [pscustomobject]@{ Text = $boxText }
+	$script:blockAdCheck = [pscustomobject]@{ IsChecked = $true }
+	$script:adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null }
+	$script:adUserStatus = $null
+	$script:adLookupTimer = [pscustomobject]@{}
+	$script:adLookupTimer | Add-Member ScriptMethod Stop { } -Force
+	$script:adLookupTimer | Add-Member ScriptMethod Start { } -Force
+}
+# name part 'jsmith' Found directly (ViaAddress $false) - the old code would NOT have replaced the box
+Set-LookupControls 'jsmith@contoso.com'
+$script:ResolveMap = @{ 'jsmith@contoso.com' = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J Smith'; ViaAddress = $false; Message = 'Found: J Smith (jsmith)' } }
+Invoke-AdLookup $true
+Assert ($script:adUserInput.Text -eq 'jsmith') "(vf) a pasted email whose name part is Found becomes the sAMAccountName"
+Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Text -eq 'jsmith' -and $script:adCtx.Stamp.Sam -eq 'jsmith') "(vf) the stamp is the resolved username"
+Assert (Has $script:Order 'label Found') "(vf) the label shows Found"
+Set-LookupControls 'jsmith@contoso.com'
+$script:ResolveMap = @{ 'jsmith@contoso.com' = @{ State = 'Mismatch'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = 'That username belongs to a different account' } }
+Invoke-AdLookup $true
+Assert ($script:adUserInput.Text -eq 'jsmith@contoso.com') "(vf) a Mismatch paste leaves the box unchanged"
+Assert ($null -eq $script:adCtx.Stamp) "(vf) a Mismatch paste sets no stamp"
+
+# ---- (vf2) C4 on the Block-click path: the first click rewrites the pasted email, the second click disables ----
+Write-Host "(vf2) Block-click: the first click rewrites the pasted email; the second disables the username once"
+ResetH
+$script:ResolveMap = @{
+	'jsmith@contoso.com' = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J Smith'; ViaAddress = $false; Message = 'Found: J Smith (jsmith)' }
+	'jsmith'             = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J Smith'; ViaAddress = $false; Message = 'Found: J Smith (jsmith)' }
+}
+Set-SingleControls -ad $true -email $false -adText 'jsmith@contoso.com'   # no stamp
+Fire $sbSingle
+Assert ($script:adUserInput.Text -eq 'jsmith') "(vf2) the first click rewrites the pasted email to the username"
+Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Text -eq 'jsmith' -and $script:adCtx.Stamp.Sam -eq 'jsmith') "(vf2) the first click stamps the resolved username"
+Assert (-not (Has $script:Order 'disable-onead')) "(vf2) the first click disables no AD account"
+Assert (-not (Has $script:Order 'disable-oneemail')) "(vf2) the first click disables no mailbox"
+ClearLogs
+Fire $sbSingle
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead jsmith' }).Count -eq 1) "(vf2) the second click disables the resolved username once"
+
+# ---- (vg) the real Invoke-AdLookup: LostFocus never stamps; a result for changed text is dropped ----
+Write-Host "(vg) the real Invoke-AdLookup: LostFocus never stamps; a stale result (text changed mid-lookup) is dropped"
+Set-LookupControls 'jsmith'
+$script:ResolveMap = @{ 'jsmith' = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J'; ViaAddress = $false; Message = 'Found: J (jsmith)' } }
+Invoke-AdLookup $false   # LostFocus
+Assert ($null -eq $script:adCtx.Stamp) "(vg) a LostFocus Found sets no stamp"
+Assert ($script:adUserInput.Text -eq 'jsmith') "(vg) LostFocus never changes the box"
+Assert (Has $script:Order 'label Found') "(vg) LostFocus still shows the label"
+Set-LookupControls 'jsmith'
+Remove-Item function:Resolve-AdUserForTerminate -ErrorAction SilentlyContinue
+function Resolve-AdUserForTerminate([string]$Text) { $script:adUserInput.Text = 'edited'; return @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J'; ViaAddress = $false; Message = 'Found' } }
+Invoke-AdLookup $true   # the box text changes WHILE the lookup runs
+Assert (-not (Has $script:Order 'label')) "(vg) a result for text that changed mid-lookup shows no label"
+Assert ($null -eq $script:adCtx.Stamp) "(vg) a stale result sets no stamp"
+Assert ($script:adUserInput.Text -eq 'edited') "(vg) the box keeps the user's newer text"
 
 Write-Host ""
 if ($script:Fail) { Write-Host "TERMINATE LOOKUP TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }

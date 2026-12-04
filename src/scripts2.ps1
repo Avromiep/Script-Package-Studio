@@ -2349,8 +2349,13 @@ function Terminate-Disable-ADAndEmailAccounts {
 		Show-LookupLabel $r
 		if ("$($r.State)" -eq 'Found') {
 			if ($FromPaste) {
-				if ($r.ViaAddress -and "$($r.Sam)".Trim()) { $adCtx.Suppress = $true; $adUserInput.Text = "$($r.Sam)"; try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}; $adCtx.Suppress = $false }
-				$adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" }
+				# C4: a Found result with a username replaces the box whenever the checked text was an address
+				# (an '@', not only a ViaAddress match), so a pasted email becomes the sAMAccountName. Replace and
+				# stamp only when there is a non-empty Sam to disable; otherwise leave the box and set no stamp.
+				if ("$($r.Sam)".Trim()) {
+					if (("$t" -match '@') -or $r.ViaAddress) { $adCtx.Suppress = $true; $adUserInput.Text = "$($r.Sam)"; try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}; $adCtx.Suppress = $false }
+					$adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" }
+				}
 			}
 		} elseif ($FromPaste) { $adCtx.Stamp = $null }
 	}
@@ -2384,8 +2389,8 @@ function Terminate-Disable-ADAndEmailAccounts {
 				$r = Resolve-AdUserForTerminate $adUser
 				Show-LookupLabel $r
 				if ("$($r.State)" -eq 'Found') {
-					if ($r.ViaAddress -and "$($r.Sam)".Trim()) { if ($adCtx) { $adCtx.Suppress = $true }; $adUserInput.Text = "$($r.Sam)"; if ($adCtx) { $adCtx.Suppress = $false } }
-					if ($adCtx) { $adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" } }
+					if ((("$adUser" -match '@') -or $r.ViaAddress) -and "$($r.Sam)".Trim()) { if ($adCtx) { $adCtx.Suppress = $true }; $adUserInput.Text = "$($r.Sam)"; if ($adCtx) { $adCtx.Suppress = $false } }
+					if ($adCtx -and "$($r.Sam)".Trim()) { $adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" } }
 					Show-Notice 'Check the name' 'Check the name shown under AD user, then click Block again.' 'Info'
 				} else {
 					if ($adCtx) { $adCtx.Stamp = $null }
@@ -2445,7 +2450,7 @@ function Terminate-Disable-ADAndEmailAccounts {
 		elseif ($done) { Show-Notice 'Done' "Blocked $done." 'Info' }
 		elseif ($errors.Count) { Show-Notice "Couldn't block" ("Nothing was blocked:`n`n" + ($errors -join "`n")) 'Error' }
 		else { Show-Notice 'Nothing done' 'Nothing to block.' 'Warn' }
-		} finally { Unlock-ScriptWindow }
+		} finally { Unlock-ScriptWindow; Reset-LookupStamp }   # C1: a completed/errored/thrown Block run clears the AD confirm stamp, so the next Block click needs a fresh confirmation
 		$progressBar1.Value = 0
 	}
 	function OnOpenTemplateButtonClick {

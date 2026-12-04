@@ -3,6 +3,10 @@
 - A bulk action's summary must tell the truth. Counts come from real results, never attempts. Never say added, disabled, created or blocked when it wasn't.
 - A progress ETA / ~each readout measures only the work it predicts: start its clock after pre-checks and popups.
 - On an add, 'not found' is a failure, never 'already there'.
+- "Copy members from..." and anything like it is read-only until the user presses the action button: it only ever calls the read cmdlets, never grants or writes, and it is tied to the signed-in tenant at read time - refuse if a switch is mid-flight, and refuse to act on a copied list if the tenant changed since it was copied.
+- Reading who has access to a mailbox drops inherited rights, Deny entries, NT AUTHORITY\SELF and other system principals, and unresolved raw SIDs (orphans), through one shared filter - never grant from those.
+- Reading a list's or group's members never truncates silently (read one past the cap and refuse when it's too big), never auto-expands a nested group, and never tries to expand a dynamic distribution list.
+- No recipient lists, addresses or SIDs are ever written to disk, a log or a transcript. The console/timing lines carry counts only.
 - A recipient-type cache lives at most one batch or one click, and never crosses tenants.
 - The recipient search index and its prefix cache are valid only for the live signed-in tenant. Clear them at the start of a switch or sign-out, and never serve matches from them while a switch is in progress, while Test-SignedIn is false, or when the live tenant key is empty.
 - Any loop that pumps the UI locks its window with Lock-ScriptWindow and unlocks in a finally.

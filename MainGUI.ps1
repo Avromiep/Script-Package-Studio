@@ -1,4 +1,4 @@
-﻿$version = "v3.4.11"
+﻿$version = "v3.4.12"
 # Script-Package GUI - WPF, styled with the BatchAV Studio design system.
 # All script logic and cmdlet calls are unchanged; only the UI layer moved
 # from WinForms to WPF (src/ui.ps1 + src/scripts*.ps1 + src/xaml/Styles.xaml).
@@ -2447,7 +2447,21 @@ if ($env:SP_SHOT) {
 		'dlg-added-mismatch'     = { New-NoticeDialog 'Added' "jane@contoso.com was added to the Teams / Microsoft 365 group `"team@contoso.com`".`n`nHeads up: you used the distribution list script, but `"team@contoso.com`" is actually a Teams / Microsoft 365 group - jane@contoso.com was still added to it." 'Info' }
 		'dlg-notice-warn'        = { New-NoticeDialog 'Wrong script for this target' "'sales@contoso.com' is a distribution list, not a mailbox.`n`nUse the 'Add-DistributionListMember' script for it instead." 'Warn' }
 		'dlg-notice-summary'     = { New-NoticeDialog 'Add complete' "sales@contoso.com (shared mailbox): 5 added, 1 already there`nContoso Team (Teams / Microsoft 365 group): 5 added`ndl@contoso.com (distribution list): 4 added, 1 failed" 'Warn' }
-		'dlg-paste'              = { New-PasteMembersDialog -TargetPrefill "sales@contoso.com`nContoso Team" }
+		'dlg-paste'              = {
+			$d = New-PasteMembersDialog -TargetPrefill "sales@contoso.com`nContoso Team"
+			# Fake a "Copy members from..." result so the row + review note + rights warning are visible
+			# in the screenshot. No tenant is contacted - this just fills the text controls.
+			try {
+				$ci = $d.FindName('CopyFromInput'); if ($ci) { $ci.Text = 'helpdesk@contoso.com' }
+				$pi = $d.FindName('PasteInput'); if ($pi) { $pi.Text = "amy@contoso.com    (Full Access + Send As)`r`nben@contoso.com    (Full Access)`r`ncara@contoso.com    (Send As)" }
+				$cn = $d.FindName('CopyFromNote'); if ($cn) { $cn.Text = 'Loaded 3 of 5 people from the shared mailbox "helpdesk@contoso.com". 2 not copied (1 outside your tenant''s domains; 1 sign-in is disabled). Nothing has been changed yet - review the list, then press Add All.'; $cn.Visibility = 'Visible' }
+				$ex = $d.FindName('CopyNotLoaded'); $eb = $d.FindName('CopyNotLoadedBody')
+				if ($ex -and $eb) { $eb.Text = "outside your tenant's domains (1): ivan@partner.co`r`nsign-in is disabled (1): olduser@contoso.com"; $ex.Header = 'Not copied (2)'; $ex.Visibility = 'Visible' }
+				$rw = $d.FindName('RightsWarning')
+				if ($rw) { $rw.Text = 'Add All gives EVERYONE in this list Full Access + Send As + Outlook auto-mapping on each shared mailbox target, even people who had only one of these at the source (see each line). Distribution lists and Microsoft 365 groups just get them as members. 2 of these people had only one of these at the source and will get both.'; $rw.Visibility = 'Visible' }
+			} catch {}
+			$d
+		}
 		'dlg-confirm'            = { New-ConfirmDialog 'Forget tenant' 'Forget "Contoso Ltd" (admin@contoso.com)? This removes it from the saved list.' }
 		'dlg-confirm-external'   = { New-ConfirmDialog 'External addresses found' "3 addresses aren't in your tenant's domains:`n`n  amy@gmail.com`n  ben@outlook.com`n  cara@partner.co`n`nBring them in so they can be added? Distribution lists get a mail contact; Teams / Microsoft 365 groups get a guest invite; shared mailboxes can't take external addresses, so those are skipped.`n`nYes = bring them in & add.  No = skip the external ones." '&#xEA88;' }
 	}

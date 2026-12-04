@@ -58,6 +58,269 @@ function Test-HarmlessMemberError([string]$Message, [string]$Action = 'add') {
 # is a dead dynamic-module variable that always comes back empty.
 function Test-TenantBusy { return [bool]$script:TenantSwitching }
 
+# ============================================================================================
+#  "Copy members from..." for the Add Paste List (v3.4.12)
+#  Read-only helpers that load the people who belong to / have access to a source (shared
+#  mailbox, distribution list or Microsoft 365 group) into the Paste List, for review before
+#  Add All. They NEVER write to Exchange and only ever call the read cmdlets listed in
+#  Get-SourceMembers. Nothing is granted until the user presses Add All.
+# ============================================================================================
+
+# A snapshot of which tenant the app is pointed at right now. A FUNCTION (not a bare $script:
+# read) so it reads the REAL script scope from inside a .GetNewClosure() handler, where a plain
+# $script: variable is a dead dynamic-module copy. Used to refuse a copy that straddles a tenant
+# switch, and (at Add All) to refuse a list copied from a tenant we're no longer signed in to.
+function Get-CopyTenantStamp {
+	return @{ Key = (Get-AcTenantKey); Active = "$($script:ActiveTenant.name)"; Switching = [bool]$script:TenantSwitching }
+}
+
+# Shared filter for mailbox permission rows. $Kind is 'FullAccess' or 'SendAs'. Keeps only real,
+# direct grants to a named person who has an address:
+#   Full Access -> not inherited, not a Deny, AccessRights has FullAccess
+#   Send As     -> AccessControlType Allow, not inherited, AccessRights has SendAs
+# Drops NT AUTHORITY\SELF and every other NT AUTHORITY principal; a raw SID trustee (S-1-... ,
+# which covers S-1-5 and S-1-12) is an unresolved/orphan entry and is dropped + counted; the
+# source mailbox and the targets are dropped. A trustee with no "@" is a nested group or bare
+# name - listed, never looked up, never loaded. Returns
+#   @{ Keep = @(trustee strings that have an @); Orphan = <int>; NoAt = @(bare names) }.
+function Select-DelegateEntries {
+	param([object[]]$Rows, [ValidateSet('FullAccess', 'SendAs')][string]$Kind, [string[]]$Exclude = @())
+	$ex = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+	foreach ($e in @($Exclude)) { if ("$e".Trim()) { [void]$ex.Add("$e".Trim()) } }
+	$keep = [System.Collections.Generic.List[string]]::new()
+	$noAt = [System.Collections.Generic.List[string]]::new()
+	$orphan = 0
+	foreach ($r in @($Rows)) {
+		if ($Kind -eq 'FullAccess') {
+			if ($r.IsInherited) { continue }
+			if ($r.Deny -eq $true) { continue }
+			if (-not ("$($r.AccessRights)" -match 'FullAccess')) { continue }
+			$tr = "$($r.User)".Trim()
+		} else {
+			if ("$($r.AccessControlType)" -ne 'Allow') { continue }
+			if ($r.IsInherited) { continue }
+			if (-not ("$($r.AccessRights)" -match 'SendAs')) { continue }
+			$tr = "$($r.Trustee)".Trim()
+		}
+		if (-not $tr) { continue }
+		if ($tr -match 'NT AUTHORITY') { continue }        # SELF and other system principals
+		if ($tr -match '^S-1-') { $orphan++; continue }    # unresolved SID (orphaned permission)
+		if ($ex.Contains($tr)) { continue }                # the source mailbox or a target
+		if ($tr -notmatch '@') { [void]$noAt.Add($tr); continue }  # nested group / bare name
+		[void]$keep.Add($tr)
+	}
+	return @{ Keep = $keep.ToArray(); Orphan = $orphan; NoAt = $noAt.ToArray() }
+}
+
+# Resolve a batch of identities to Get-User rows using chunked OData filters (never one call per
+# identity). $Field is the property to filter + match on ('UserPrincipalName' for mailbox trustees,
+# 'WindowsEmailAddress' for list/group members). Single quotes in a value are doubled for the OData
+# filter; a value that contains a double-quote or newline is NOT filtered on (it would break the
+# query) and is returned in Unqueryable instead. A chunk that throws sets Failed and its people are
+# simply not in Found. Returns @{ Found = @{ keyLower -> user }; Unqueryable = @(values); Failed }.
+function Resolve-UsersByFilter {
+	param([string[]]$Values, [string]$Field = 'UserPrincipalName', [int]$ChunkSize = 50)
+	$found = @{}; $unq = [System.Collections.Generic.List[string]]::new(); $failed = $false
+	$clean = [System.Collections.Generic.List[string]]::new()
+	foreach ($v in @($Values)) {
+		$s = "$v"
+		if (-not $s.Trim()) { continue }
+		if ($s -match '["\r\n]') { [void]$unq.Add($s); continue }
+		[void]$clean.Add($s)
+	}
+	for ($i = 0; $i -lt $clean.Count; $i += $ChunkSize) {
+		$chunk = $clean[$i..([Math]::Min($i + $ChunkSize - 1, $clean.Count - 1))]
+		$filter = ($chunk | ForEach-Object { "$Field -eq '" + ($_ -replace "'", "''") + "'" }) -join ' -or '
+		try {
+			$rows = @(Get-User -Filter $filter -ErrorAction Stop)
+			foreach ($u in $rows) { $key = "$($u.$Field)".ToLower(); if ($key) { $found[$key] = $u } }
+		} catch { $failed = $true }
+	}
+	return @{ Found = $found; Unqueryable = $unq.ToArray(); Failed = $failed }
+}
+
+# Load the people of a source into a reviewable list, read-only, on the main session. Only ever
+# calls: Get-Recipient, Get-EXOMailboxPermission / Get-MailboxPermission, Get-RecipientPermission,
+# Get-DistributionGroupMember, Get-UnifiedGroup, Get-UnifiedGroupLinks, Get-User, Get-AcceptedDomain,
+# Confirm-YesNo. Never writes. Returns either
+#   @{ Ok = $false; Note = '<plain reason>' }                                  (nothing loaded)
+# or
+#   @{ Ok = $true; Loaded = @(@{ Email; Tag }); N; M; SourceType; SourceName;
+#      Excluded = <ordered reason -> List[name]>; Orphan; NotChecked; OneRight; NotCopied }.
+function Get-SourceMembers {
+	param(
+		[string]$Source,
+		[string]$Which = 'either',
+		[string[]]$Skip = @(),
+		[int]$TargetCount = 0,
+		[int]$WarnPeople = 50,
+		[int]$WarnPairs = 500,
+		[int]$Max = 1000
+	)
+	$src = "$Source".Trim()
+	if (-not $src) { return @{ Ok = $false; Note = 'Type a shared mailbox, distribution list or Microsoft 365 group to copy from.' } }
+	$mailboxKinds = @('UserMailbox', 'SharedMailbox', 'RoomMailbox', 'EquipmentMailbox', 'RemoteUserMailbox', 'RemoteSharedMailbox')
+	$excluded = [ordered]@{}
+	function _addExcl([string]$Reason, [string]$Name) {
+		if (-not $excluded.Contains($Reason)) { $excluded[$Reason] = [System.Collections.Generic.List[string]]::new() }
+		[void]$excluded[$Reason].Add("$Name")
+	}
+
+	# Skip the source itself and every target when loading.
+	$skipSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+	[void]$skipSet.Add($src)
+	foreach ($t in @($Skip)) { if ("$t".Trim()) { [void]$skipSet.Add("$t".Trim()) } }
+
+	# 1) Identify the source - must be exactly one recipient.
+	$rcpts = @()
+	try { $rcpts = @(Get-Recipient -Identity $src -ErrorAction Stop) }
+	catch { return @{ Ok = $false; Note = "Couldn't find `"$src`" - check the name or address and try again. Nothing was loaded." } }
+	if ($rcpts.Count -ne 1) { return @{ Ok = $false; Note = "`"$src`" matched $($rcpts.Count) recipients - use its exact email address. Nothing was loaded." } }
+	$rcp = $rcpts[0]
+	$rtd = "$($rcp.RecipientTypeDetails)"
+	$srcName = if ("$($rcp.DisplayName)".Trim()) { "$($rcp.DisplayName)".Trim() } else { $src }
+
+	$isMailbox = $false; $isDL = $false; $isM365 = $false; $srcType = ''
+	switch -Regex ($rtd) {
+		'^SharedMailbox$' { $isMailbox = $true; $srcType = 'shared mailbox' }
+		'^UserMailbox$' {
+			if (-not (Confirm-YesNo 'Personal mailbox' 'This is a personal mailbox. Copy the people who have access to it?' '&#xEA88;')) { return @{ Ok = $false; Note = 'Nothing was loaded.' } }
+			$isMailbox = $true; $srcType = "user's mailbox"
+		}
+		'^MailUniversalDistributionGroup$' { $isDL = $true; $srcType = 'distribution list' }
+		'^MailUniversalSecurityGroup$' { $isDL = $true; $srcType = 'mail-enabled security group' }
+		'^GroupMailbox$' { $isM365 = $true; $srcType = 'Microsoft 365 group' }
+		'DynamicDistribution' { return @{ Ok = $false; Note = "`"$srcName`" is a dynamic distribution list - its membership is computed by a rule, so it isn't copied. Nothing was loaded." } }
+		default { return @{ Ok = $false; Note = "`"$srcName`" is a $(Get-RecipientTypeName $rtd) - only a shared mailbox, distribution list or Microsoft 365 group can be copied. Nothing was loaded." } }
+	}
+
+	# 2) Accepted domains - needed by every path. No domains => load nothing.
+	$domSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+	try { foreach ($d in @(Get-AcceptedDomain -ErrorAction Stop)) { $dn = "$($d.DomainName)".Trim(); if ($dn) { [void]$domSet.Add($dn) } } }
+	catch { return @{ Ok = $false; Note = "Couldn't read your tenant's domains - nothing was loaded." } }
+	if ($domSet.Count -eq 0) { return @{ Ok = $false; Note = "Couldn't read your tenant's domains - nothing was loaded." } }
+
+	$loaded = [System.Collections.Generic.List[object]]::new()
+	$seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+	$orphan = 0; $notChecked = 0; $oneRight = 0; $M = 0
+
+	if ($isMailbox) {
+		$which = ("$Which").ToLower()
+		$readFull = ($which -in @('either', 'both', 'full'))
+		$readSA = ($which -in @('either', 'both', 'sendas'))
+		$faRows = @(); $saRows = @()
+		if ($readFull) {
+			$cmd = if (Get-Command Get-EXOMailboxPermission -ErrorAction SilentlyContinue) { 'Get-EXOMailboxPermission' } else { 'Get-MailboxPermission' }
+			$p = @{ Identity = $src; ErrorAction = 'Stop' }
+			if ((Get-Command $cmd).Parameters.ContainsKey('ResultSize')) { $p['ResultSize'] = ($Max + 1) }
+			$faRows = @(& $cmd @p)
+		}
+		if ($readSA) {
+			$p = @{ Identity = $src; ErrorAction = 'Stop' }
+			if ((Get-Command Get-RecipientPermission).Parameters.ContainsKey('ResultSize')) { $p['ResultSize'] = ($Max + 1) }
+			$saRows = @(Get-RecipientPermission @p)
+		}
+		$faSel = Select-DelegateEntries -Rows $faRows -Kind FullAccess -Exclude (@($skipSet))
+		$saSel = Select-DelegateEntries -Rows $saRows -Kind SendAs -Exclude (@($skipSet))
+		$orphan = [int]$faSel.Orphan + [int]$saSel.Orphan
+		foreach ($n in (@($faSel.NoAt) + @($saSel.NoAt) | Select-Object -Unique)) { _addExcl 'a group inside this one (members not expanded)' $n }
+
+		# origin per trustee
+		$orig = @{}
+		foreach ($t in $faSel.Keep) { $k = $t.ToLower(); if (-not $orig.ContainsKey($k)) { $orig[$k] = @{ Full = $false; SendAs = $false; Raw = $t } }; $orig[$k].Full = $true }
+		foreach ($t in $saSel.Keep) { $k = $t.ToLower(); if (-not $orig.ContainsKey($k)) { $orig[$k] = @{ Full = $false; SendAs = $false; Raw = $t } }; $orig[$k].SendAs = $true }
+		if ($orig.Count -gt $Max) { return @{ Ok = $false; Note = "`"$srcName`" has more than $Max people with access - too big for the Paste List. Use the CSV bulk import instead. Nothing was loaded." } }
+
+		$candidates = @()
+		foreach ($k in $orig.Keys) {
+			$o = $orig[$k]
+			$take = switch ($which) { 'full' { $o.Full } 'sendas' { $o.SendAs } 'both' { $o.Full -and $o.SendAs } default { $o.Full -or $o.SendAs } }
+			if ($take) { $candidates += $o }
+		}
+		$res = Resolve-UsersByFilter -Values (@($candidates | ForEach-Object { $_.Raw })) -Field 'UserPrincipalName'
+		foreach ($bad in $res.Unqueryable) { _addExcl "couldn't confirm who this is" $bad }
+		foreach ($o in $candidates) {
+			$u = $res.Found[$o.Raw.ToLower()]
+			if (-not $u) { if ($o.Raw -notmatch '["\r\n]') { _addExcl "couldn't confirm who this is" $o.Raw }; continue }
+			$udet = "$($u.RecipientTypeDetails)"
+			$primary = "$($u.WindowsEmailAddress)".Trim()
+			if ($u.AccountDisabled) { _addExcl 'sign-in is disabled' $(if ($primary) { $primary } else { $o.Raw }); continue }
+			if (-not $primary -or $o.Raw -match '#EXT#') { _addExcl 'not a mailbox (contact, mail user, or guest)' $o.Raw; continue }
+			if ($mailboxKinds -notcontains $udet) { _addExcl 'not a mailbox (contact, mail user, or guest)' $primary; continue }
+			if (-not $domSet.Contains(($primary -split '@')[-1])) { _addExcl "outside your tenant's domains" $primary; continue }
+			if ($skipSet.Contains($primary)) { continue }
+			if (-not $seen.Add($primary)) { continue }
+			$label = if ($o.Full -and $o.SendAs) { 'Full Access + Send As' } elseif ($o.Full) { 'Full Access' } else { 'Send As' }
+			if ($udet -ne 'UserMailbox') { $label += " - $(Get-RecipientTypeName $udet)" }
+			if ($readFull -and $readSA -and ($o.Full -ne $o.SendAs)) { $oneRight++ }
+			[void]$loaded.Add(@{ Email = $primary; Tag = $label })
+		}
+		$M = $orig.Count
+	} else {
+		$members = @()
+		if ($isDL) {
+			$p = @{ Identity = $src; ErrorAction = 'Stop' }
+			if ((Get-Command Get-DistributionGroupMember).Parameters.ContainsKey('ResultSize')) { $p['ResultSize'] = ($Max + 1) }
+			$members = @(Get-DistributionGroupMember @p)
+			$M = $members.Count
+		} else {
+			$p = @{ Identity = $src; LinkType = 'Members'; ErrorAction = 'Stop' }
+			if ((Get-Command Get-UnifiedGroupLinks).Parameters.ContainsKey('ResultSize')) { $p['ResultSize'] = ($Max + 1) }
+			$members = @(Get-UnifiedGroupLinks @p)
+			$M = $members.Count
+			try { $g = @(Get-UnifiedGroup -Identity $src -ErrorAction Stop)[0]; if ($g -and $null -ne $g.GroupMemberCount) { $M = [int]$g.GroupMemberCount } } catch {}
+		}
+		if ($members.Count -gt $Max) { return @{ Ok = $false; Note = "`"$srcName`" has more than $Max members - too big for the Paste List. Use the CSV bulk import instead. Nothing was loaded." } }
+		$cands = [System.Collections.Generic.List[object]]::new()
+		foreach ($mb in $members) {
+			$mdet = "$($mb.RecipientTypeDetails)"
+			$pa = "$($mb.PrimarySmtpAddress)".Trim()
+			$name = if ("$($mb.DisplayName)".Trim()) { "$($mb.DisplayName)".Trim() } elseif ($pa) { $pa } else { "$($mb.Name)" }
+			if ($mdet -match 'Group' -or $mdet -match 'DynamicDistribution') { _addExcl 'a group inside this one (members not expanded)' $name; continue }
+			if ($mailboxKinds -notcontains $mdet) { _addExcl 'not a mailbox (contact, mail user, or guest)' $(if ($pa) { $pa } else { $name }); continue }
+			if (-not $pa -or $pa -match '#EXT#') { _addExcl 'not a mailbox (contact, mail user, or guest)' $name; continue }
+			if (-not $domSet.Contains(($pa -split '@')[-1])) { _addExcl "outside your tenant's domains" $pa; continue }
+			if ($skipSet.Contains($pa)) { continue }
+			[void]$cands.Add(@{ Email = $pa })
+		}
+		$res = Resolve-UsersByFilter -Values (@($cands | ForEach-Object { $_.Email })) -Field 'WindowsEmailAddress'
+		foreach ($c in $cands) {
+			if (-not $seen.Add($c.Email)) { continue }
+			$u = $res.Found[$c.Email.ToLower()]
+			if ($u) {
+				if ($u.AccountDisabled) { _addExcl 'sign-in is disabled' $c.Email; continue }
+				[void]$loaded.Add(@{ Email = $c.Email; Tag = '' })
+			} else {
+				$notChecked++
+				[void]$loaded.Add(@{ Email = $c.Email; Tag = 'sign-in status not checked' })
+			}
+		}
+	}
+
+	# Size gate - once we know how many we'd load. No partial loads.
+	$N = $loaded.Count
+	if ($N -gt $WarnPeople -or ($N * $TargetCount) -gt $WarnPairs) {
+		$pairs = $N * $TargetCount
+		$msg = if ($TargetCount -gt 0) { "This will load $N people and, with your $TargetCount target(s), set up about $pairs permission changes when you press Add All. Go ahead?" } else { "This will load $N people into the list. Go ahead?" }
+		if (-not (Confirm-YesNo 'Large copy' $msg '&#xEA88;')) { return @{ Ok = $false; Note = 'Nothing was loaded.' } }
+	}
+
+	$exclCount = 0; foreach ($k in $excluded.Keys) { $exclCount += $excluded[$k].Count }
+	return @{
+		Ok         = $true
+		Loaded     = $loaded.ToArray()
+		N          = $N
+		M          = $M
+		SourceType = $srcType
+		SourceName = $srcName
+		Excluded   = $excluded
+		Orphan     = $orphan
+		NotChecked = $notChecked
+		OneRight   = $oneRight
+		NotCopied  = ($exclCount + $orphan)
+	}
+}
+
 # Show ONE summary popup after a bulk add/remove (instead of a popup per row). $Counts has
 # done/noop/failed/skipped; $Action is 'add' or 'remove' for the wording.
 function Show-BulkSummary([hashtable]$Counts, [string]$Action, $Corrected = $null) {
@@ -415,6 +678,32 @@ function New-PasteMembersDialog {
 	$targetsLabel = "Will be $targetsWord - check/edit:"
 	$hintLine = "Top = the PEOPLE. Bottom = WHERE they go."
 	$winTitle = if ($isRemove) { 'Remove people from lists/groups (paste)' } else { 'Add people to lists/groups (paste)' }
+	# "Copy members from..." is an ADD-only shortcut: load the people of a shared mailbox, distribution
+	# list or Microsoft 365 group into the top box for review. Nothing appears in remove mode.
+	$copyBlock = ''
+	$rightsBlock = ''
+	if (-not $isRemove) {
+		$copyBlock = @'
+			<Border Style="{DynamicResource Divider}"/>
+			<TextBlock Text="- or copy the people from a shared mailbox, distribution list or Microsoft 365 group -" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+			<TextBox x:Name="CopyFromInput"/>
+			<TextBlock Text="From a shared mailbox, load:" Style="{DynamicResource Dim}" Margin="0,8,0,2"/>
+			<ComboBox x:Name="CopyFromWhich" SelectedIndex="0">
+				<ComboBoxItem Content="People with either Full Access or Send As"/>
+				<ComboBoxItem Content="People with Full Access and Send As"/>
+				<ComboBoxItem Content="People with Full Access"/>
+				<ComboBoxItem Content="People with Send As"/>
+			</ComboBox>
+			<Button x:Name="CopyFromBtn" Style="{DynamicResource BtnSecondary}" Content="Copy members from..." Margin="0,8,0,0"/>
+			<TextBlock x:Name="CopyFromNote" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+			<Expander x:Name="CopyNotLoaded" Header="Not copied" Margin="0,4,0,0" Visibility="Collapsed">
+				<TextBlock x:Name="CopyNotLoadedBody" Style="{DynamicResource Small}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+			</Expander>
+'@
+		$rightsBlock = @'
+			<TextBlock x:Name="RightsWarning" TextWrapping="Wrap" Margin="0,10,0,0" FontWeight="SemiBold" Foreground="{DynamicResource WarnBrush}" Visibility="Collapsed"/>
+'@
+	}
 	$win = New-StyledDialog -Title "$winTitle" -Icon '&#xED75;' -BodyXaml @"
 <StackPanel Margin="16" Width="480">
 	<Border Style="{DynamicResource Card}">
@@ -424,6 +713,7 @@ function New-PasteMembersDialog {
 			<Grid>
 				<TextBox x:Name="PasteInput" Style="{DynamicResource TextArea}" Height="90" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
 			</Grid>
+$copyBlock
 			<Grid Margin="0,10,0,4">
 				<TextBlock Text="$peopleLabel" Style="{DynamicResource Dim}" HorizontalAlignment="Left"/>
 				<TextBlock x:Name="PasteCount" Style="{DynamicResource Small}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
@@ -439,6 +729,7 @@ function New-PasteMembersDialog {
 				<TextBlock x:Name="PasteTargetsCount" Style="{DynamicResource Small}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
 			</Grid>
 			<TextBox x:Name="PasteTargetsPreview" Style="{DynamicResource TextArea}" Height="60" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
+$rightsBlock
 			<Grid Margin="0,14,0,0">
 				<Button x:Name="PasteCancelBtn" Style="{DynamicResource BtnGhost}" Content="Cancel" HorizontalAlignment="Left" MinWidth="90"/>
 				<Button x:Name="PasteAddBtn" Style="{DynamicResource BtnPrimary}" Content="$verb All" HorizontalAlignment="Right" MinWidth="140"/>
@@ -455,6 +746,17 @@ function New-PasteMembersDialog {
 	$targetsCount   = $win.FindName('PasteTargetsCount')
 	$result = @{ Counts = $null; Lines = $null; AnyFailed = $false; TargetCount = 0; Action = $Action }
 	$win.Tag = $result
+	# Add-only: the "Copy members from..." controls + the tenant the last copy came from. $copyState is
+	# captured by both the Copy and Add All .GetNewClosure() handlers below (closures snapshot it by
+	# reference), so Add All can refuse a list copied before a tenant switch.
+	$copyFromInput = $win.FindName('CopyFromInput')
+	$copyFromWhich = $win.FindName('CopyFromWhich')
+	$copyFromBtn   = $win.FindName('CopyFromBtn')
+	$copyFromNote  = $win.FindName('CopyFromNote')
+	$copyNotLoaded = $win.FindName('CopyNotLoaded')
+	$copyNotBody   = $win.FindName('CopyNotLoadedBody')
+	$rightsWarning = $win.FindName('RightsWarning')
+	$copyState = @{ Stamp = $null }
 
 	Set-FieldWatermark $pasteBox 'e.g. jane@contoso.com, bob@contoso.com - or paste any text'
 	Set-FieldWatermark $targetsInput 'e.g. sales@contoso.com or Sales Team'
@@ -488,9 +790,90 @@ function New-PasteMembersDialog {
 	$targetsInput.Text = $TargetPrefill
 	& $refreshTargets
 
+	# Add-only: "Copy members from..." loads a source's people into the top box for review. Read-only;
+	# nothing is granted here. Guarded by the tenant stamp at both ends: a switch mid-load, or a switch
+	# between copying and Add All, discards the result.
+	if ((-not $isRemove) -and $copyFromBtn) {
+		Enable-RecipientAutocomplete $copyFromInput 'Any'
+		Set-FieldWatermark $copyFromInput 'Shared mailbox, distribution list or Microsoft 365 group'
+		$copyFromBtn.Add_Click({
+			$source = "$($copyFromInput.Text)".Trim()
+			$setNote = { param($t) $copyFromNote.Text = "$t"; $copyFromNote.Visibility = 'Visible' }.GetNewClosure()
+			if (-not $source) { & $setNote 'Type a shared mailbox, distribution list or Microsoft 365 group to copy from.'; return }
+			# T0: refuse before doing anything if we're not cleanly signed in to one tenant.
+			$t0 = Get-CopyTenantStamp
+			if (-not $t0.Key -or -not $t0.Active -or $t0.Switching) { & $setNote "Connect to a tenant first (top bar) - nothing was loaded."; return }
+			# Which rights define "has access" for a shared-mailbox source (ignored for lists/groups).
+			$which = switch ([int]$copyFromWhich.SelectedIndex) { 1 { 'both' } 2 { 'full' } 3 { 'sendas' } default { 'either' } }
+			# The targets already parsed in the bottom box are skipped (never copy someone onto themselves).
+			$skip = @($targetsPreview.Text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+			$sw = [System.Diagnostics.Stopwatch]::StartNew()
+			Lock-ScriptWindow $win
+			$r = $null
+			try {
+				Set-ItemStatus "Reading members of $source..."
+				$r = Get-SourceMembers -Source $source -Which $which -Skip $skip -TargetCount (@($skip).Count)
+			} catch {
+				$r = @{ Ok = $false; Note = "Couldn't read that source: $("$($_.Exception.Message)".Trim()) Nothing was loaded." }
+			} finally { Unlock-ScriptWindow; Set-ItemStatus 'Ready' }
+			# T1: a tenant switch while we were reading invalidates everything - load nothing.
+			$t1 = Get-CopyTenantStamp
+			if ($t1.Key -ne $t0.Key -or $t1.Active -ne $t0.Active -or -not $t1.Key -or $t1.Switching) { & $setNote 'Tenant changed while loading - nothing was loaded.'; return }
+			if (-not $r.Ok) { $copyNotLoaded.Visibility = 'Collapsed'; if ($rightsWarning) { $rightsWarning.Visibility = 'Collapsed' }; & $setNote $r.Note; return }
+
+			# Build one plain-text line per person: "jane@contoso.com    (Full Access + Send As)". The
+			# parenthetical has no "@", so Get-EmailsFromText still reads exactly the address from each line.
+			$lines = @($r.Loaded | ForEach-Object { if ($_.Tag) { "$($_.Email)    ($($_.Tag))" } else { $_.Email } })
+			$block = ($lines -join "`r`n")
+			if ("$($pasteBox.Text)".Trim()) {
+				# Replace vs add. Closing the question (= No) ADDS, never destroys what's already typed.
+				if (Confirm-YesNo 'People already in the list' 'Replace the people already in the list? Yes = replace, No = add to them.' '&#xF561;') { $pasteBox.Text = $block }
+				else { $pasteBox.Text = ("$($pasteBox.Text)".TrimEnd() + "`r`n" + $block) }
+			} else { $pasteBox.Text = $block }
+			$copyState.Stamp = $t0
+
+			# Review note + the "Not copied" breakdown, grouped by reason. No names go to the console.
+			$reasonBits = @()
+			foreach ($k in $r.Excluded.Keys) { $reasonBits += "$($r.Excluded[$k].Count) $k" }
+			if ([int]$r.Orphan -gt 0) { $reasonBits += "$($r.Orphan) a system or unresolved entry" }
+			$notCopiedPhrase = if ([int]$r.NotCopied -gt 0) { "$($r.NotCopied) not copied (" + ($reasonBits -join '; ') + '). ' } else { '' }
+			$checkPhrase = if ([int]$r.NotChecked -gt 0) { "$($r.NotChecked) loaded with sign-in status not checked. " } else { '' }
+			& $setNote "Loaded $($r.N) of $($r.M) people from the $($r.SourceType) `"$($r.SourceName)`". $notCopiedPhrase$checkPhrase Nothing has been changed yet - review the list, then press Add All."
+			if ($reasonBits.Count) {
+				$bodyLines = @()
+				foreach ($k in $r.Excluded.Keys) { $bodyLines += "$k ($($r.Excluded[$k].Count)): " + (($r.Excluded[$k]) -join ', ') }
+				if ([int]$r.Orphan -gt 0) { $bodyLines += "a system or unresolved entry ($($r.Orphan))" }
+				$copyNotBody.Text = ($bodyLines -join "`r`n")
+				$copyNotLoaded.Header = "Not copied ($($r.NotCopied))"
+				$copyNotLoaded.Visibility = 'Visible'
+			} else { $copyNotLoaded.Visibility = 'Collapsed' }
+
+			# Rights warning: Add All grants everyone BOTH Full Access and Send As on each shared-mailbox
+			# target (lists/groups just get them as members), even people who had only one right at source.
+			if ($rightsWarning) {
+				$warn = "Add All gives EVERYONE in this list Full Access + Send As + Outlook auto-mapping on each shared mailbox target, even people who had only one of these at the source (see each line). Distribution lists and Microsoft 365 groups just get them as members."
+				if ([int]$r.OneRight -gt 0) { $warn += " $($r.OneRight) of these people had only one of these at the source and will get both." }
+				$rightsWarning.Text = $warn
+				$rightsWarning.Visibility = if ($r.N -gt 0) { 'Visible' } else { 'Collapsed' }
+			}
+			# ONE console line - counts only, never a name / address / SID / error text.
+			try { Write-Host ("copy: source=$($r.SourceType) loaded=$($r.N) excluded=$([int]$r.NotCopied - [int]$r.Orphan) orphan=$($r.Orphan) notchecked=$($r.NotChecked) ms=$($sw.ElapsedMilliseconds)") } catch {}
+		}.GetNewClosure())
+	}
+
 	$win.FindName('PasteCancelBtn').Add_Click({ $win.Close() }.GetNewClosure())
 
 	$win.FindName('PasteAddBtn').Add_Click({
+		# A list copied from one tenant must not be granted after a switch to another. If this list came
+		# from "Copy members from...", refuse unless we're still on that exact tenant; clear it so a stale
+		# list can't be re-submitted. (Get-CopyTenantStamp is a function so it reads the real script scope.)
+		if ($copyState -and $copyState.Stamp) {
+			$now = Get-CopyTenantStamp
+			if ($now.Key -ne $copyState.Stamp.Key -or $now.Active -ne $copyState.Stamp.Active -or -not $now.Key -or $now.Switching) {
+				$pasteBox.Text = ''; $copyState.Stamp = $null
+				Show-Notice 'Tenant changed' 'Signed-in tenant changed since the list was copied - copy it again. Nothing was changed.' 'Warn'; return
+			}
+		}
 		$members = @(Get-EmailsFromText $previewBox.Text)
 		# targets: the preview is already the final, filtered list (emails only, or plain names) in order
 		$targets = @($targetsPreview.Text -split "?

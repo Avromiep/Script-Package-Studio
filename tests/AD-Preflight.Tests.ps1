@@ -225,15 +225,16 @@ try {
 	Assert (Has $script:Log 'test-signedin') "email-only checks the tenant"
 	Assert (Has $script:Log 'disable-oneemail') "email-only disabled the mailbox"
 
-	# ======== (c) Terminate single, module present, user not found ========
-	Write-Host "(c) Terminate single: user not found -> couldn't-find popup, no change"
+	# ======== (c) Terminate single, module present, picked user fails the re-verify -> no change ========
+	# v3.4.15: a current pick that no longer re-verifies shows an inline label (not a modal) and disables nothing.
+	Write-Host "(c) Terminate single: the re-verify fails -> inline 'pick again', no change"
 	Set-TermControls -ad $true -email $true
 	Reset -ADok $true -GetThrows $true
 	$script:ResolveState = 'NotFound'
 	Fire $sbTermSingle
-	Assert (Has $script:Log 'resolve bob') "the AD user was looked up (read-only lookup)"
-	Assert (Has $script:Log 'popup') "a couldn't-find notice was shown"
-	Assert (-not (Has $script:Log 'test-signedin')) "tenant NOT contacted after a missing user"
+	Assert (Has $script:Log 'resolve bob') "the picked user was re-verified (read-only lookup)"
+	Assert (Has $script:Log 'label Error') "an inline 'couldn't confirm - pick again' label was shown"
+	Assert (-not (Has $script:Log 'test-signedin')) "tenant NOT contacted after a failed re-verify"
 	Assert (-not ($script:Log -contains 'lock')) "no lock"
 	Assert (-not (Has $script:Log 'disable-onead')) "no AD disable"
 
@@ -435,7 +436,7 @@ foreach ($f in $files) {
 }
 # Frozen inventory (prefix-name matches include our own New-AD*/New-Add* helper calls - this list only has
 # to stay STABLE; any add/remove of an AD-touching function trips it so it gets re-reviewed).
-$expectedInv = @('<top>','Add-Contacts','Block-User','CreateADAccounts','CreateAccounts','Disable-OneAd','New-ADAccounts','New-ADAndEmailAccounts','OnBlockButtonClick','OnRunButtonClick','Resolve-AdUserForTerminate','Set-ACLPermissions','Terminate-Disable-ADAndEmailAccounts','Test-ADModule')
+$expectedInv = @('<top>','Add-Contacts','Block-User','CreateADAccounts','CreateAccounts','Disable-OneAd','Find-AdUsersForTerminatePick','New-ADAccounts','New-ADAndEmailAccounts','OnBlockButtonClick','OnRunButtonClick','Resolve-AdUserForTerminate','Set-ACLPermissions','Terminate-Disable-ADAndEmailAccounts','Test-ADModule')
 $foundArr = @($found)
 $missing = @($expectedInv | Where-Object { $foundArr -notcontains $_ })
 $extra = @($foundArr | Where-Object { $expectedInv -notcontains $_ })

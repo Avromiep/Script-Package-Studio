@@ -2316,16 +2316,20 @@ function Terminate-Disable-ADAndEmailAccounts {
 	#   Suppress   = $true only while we replace the box text ourselves, so our own TextChanged doesn't clear the stamp
 	#   OpenTenant = the tenant snapshot from when this window opened (C7)
 	$adUserStatus = $null
+	# $adCtx is the shared, MUTABLE pick state (a pscustomobject, so the nested handlers mutate it by reference):
+	#   Stamp      = @{ Text; Sam; Name; EmailMismatch; EnteredEmail } once a person is PICKED from the list (else $null)
+	#   Suppress   = $true only while we set the box text ourselves, so our own TextChanged doesn't clear the stamp
+	#   OpenTenant = the tenant snapshot from when this window opened (C7)
 	$adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null }
-	$adLookupTimer = New-Object System.Windows.Threading.DispatcherTimer
-	$adLookupTimer.Interval = [TimeSpan]::FromMilliseconds(300)   # debounce a paste before the read-only lookup
+	$adPicker = $null   # the AD-user picker handle (set at dialog open). $null means "no list": Block only hints.
 	# The signed-in tenant RIGHT NOW (a function, so a handler reads the real script scope). C7 compares this
 	# to $adCtx.OpenTenant to refuse email work after a tenant switch.
 	function Get-TermTenantStamp { return @{ Key = (Get-AcTenantKey); Active = "$($script:ActiveTenant.name)"; Switching = [bool]$script:TenantSwitching } }
-	# Show one lookup result under the AD user box, coloured by state. Guards a missing control (tests / SP_SHOT).
+	# v3.4.15: one inline message under the AD user box - a hint (WarnBrush) or a problem (ErrorBrush). The old
+	# green "Found: Name (sam)" success label is gone: picking a person from the dropdown IS the confirmation.
 	function Show-LookupLabel($r) {
 		if (-not $adUserStatus) { return }
-		$brush = switch ("$($r.State)") { 'Found' { 'SuccessBrush' } 'Error' { 'ErrorBrush' } 'Unavailable' { 'ErrorBrush' } default { 'WarnBrush' } }
+		$brush = if ("$($r.State)" -eq 'Error' -or "$($r.State)" -eq 'Unavailable') { 'ErrorBrush' } else { 'WarnBrush' }
 		try { $adUserStatus.Foreground = $script:StyleDict[$brush] } catch {}
 		$adUserStatus.Text = "$($r.Message)"
 		$adUserStatus.Visibility = 'Visible'
@@ -2334,36 +2338,38 @@ function Terminate-Disable-ADAndEmailAccounts {
 		$adCtx.Stamp = $null
 		if ($adUserStatus) { $adUserStatus.Text = ''; $adUserStatus.Visibility = 'Collapsed' }
 	}
-	# Run the read-only lookup for the CURRENT box text. $FromPaste: a Found email may replace the box with
-	# the sAMAccountName and SET the stamp; LostKeyboardFocus ($FromPaste $false) only ever updates the label.
-	# It never clicks Block, never disables, never opens a sub-dialog. A stale result (the box text changed
-	# while the lookup ran) is dropped - no label change, no stamp, no field replace.
-	function Invoke-AdLookup([bool]$FromPaste) {
-		$adLookupTimer.Stop()
-		if (-not ($blockAdCheck.IsChecked -eq $true)) { return }
-		$t = "$($adUserInput.Text)".Trim()
-		if (-not $t) { return }
+	# v3.4.15: the ONLY place that sets a non-null stamp. The picker calls this (OnPick) when a person is picked.
+	# EmailMismatch marks a pick that came from a pasted email whose account doesn't actually carry that email.
+	function OnAdUserPicked($row) {
+		if (-not $row -or $row.IsInfo -or -not $row.Pickable -or -not "$($row.Sam)".Trim()) { return }
+		if (-not ($adUserInput.IsEnabled)) { return }
 		if (Test-ScriptRunBusy $adUserInput) { return }
-		$r = Resolve-AdUserForTerminate $t
-		if ("$($adUserInput.Text)".Trim() -ne $t) { return }
-		Show-LookupLabel $r
-		if ("$($r.State)" -eq 'Found') {
-			if ($FromPaste) {
-				# C4: a Found result with a username replaces the box whenever the checked text was an address
-				# (an '@', not only a ViaAddress match), so a pasted email becomes the sAMAccountName. Replace and
-				# stamp only when there is a non-empty Sam to disable; otherwise leave the box and set no stamp.
-				if ("$($r.Sam)".Trim()) {
-					if (("$t" -match '@') -or $r.ViaAddress) { $adCtx.Suppress = $true; $adUserInput.Text = "$($r.Sam)"; try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}; $adCtx.Suppress = $false }
-					$adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" }
-				}
-			}
-		} elseif ($FromPaste) { $adCtx.Stamp = $null }
+		$adCtx.Suppress = $true
+		$adUserInput.Text = "$($row.Sam)"
+		try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}
+		$adCtx.Suppress = $false
+		$mismatch = ([bool]"$($row.QueryAddress)".Trim()) -and ("$($row.How)" -eq 'username')
+		$enteredEmail = if ($mismatch) { "$($row.QueryAddress)" } else { '' }
+		$adCtx.Stamp = @{ Text = "$($row.Sam)"; Sam = "$($row.Sam)"; Name = "$($row.Name)"; EmailMismatch = $mismatch; EnteredEmail = $enteredEmail }
+		if ($adUserStatus) { $adUserStatus.Text = ''; $adUserStatus.Visibility = 'Collapsed' }
 	}
-	function StartAdPasteTimer { if ($blockAdCheck.IsChecked -eq $true) { $adLookupTimer.Stop(); $adLookupTimer.Start() } }
+	# Open the pick list for $text (used by Block when there's no current pick). Sets an inline hint and, when a
+	# picker handle exists, opens the dropdown (deferred past the Block button's mouse-up by the handle itself).
+	function Show-AdPickList([string]$text) {
+		if ($text.Length -lt 2) { Show-LookupLabel @{ State = 'Hint'; Message = 'Type at least 2 letters, then pick from the list.' }; return }
+		$rows = @(Find-AdUsersForTerminatePick $text)
+		if ("$($adUserInput.Text)".Trim() -ne $text) { return }   # the box changed while we queried - drop
+		if ($rows.Count -eq 1 -and $rows[0].IsInfo) {
+			$isErr = ("$($rows[0].Reason)" -like "Couldn't check AD*")
+			Show-LookupLabel @{ State = $(if ($isErr) { 'Error' } else { 'Hint' }); Message = "$($rows[0].Reason)" }
+		} else {
+			Show-LookupLabel @{ State = 'Hint'; Message = 'Pick the person from the list, then click Block.' }
+		}
+		if ($adPicker) { $adPicker.Open($rows, '') }
+	}
 	function OnAdUserTextChanged {
 		if ($adCtx.Suppress) { return }
 		Reset-LookupStamp
-		if ($adLookupTimer.IsEnabled) { $adLookupTimer.Stop(); $adLookupTimer.Start() }   # a paste is pending: re-debounce to the latest text
 	}
 
 	function OnBlockButtonClick {
@@ -2381,31 +2387,33 @@ function Terminate-Disable-ADAndEmailAccounts {
 		}
 		if ($blockAd -and -not (Confirm-ADAvailable)) { $progressBar1.Value = 0; return }
 		if ($blockAd) {
-			# C5: only a CONFIRMED exact match, re-verified here, lets the disable run. Without a current stamp
-			# for the exact text now in the box, we run the read-only lookup, show the result, and STOP - the
-			# user reads the name under "AD user" and clicks Block again. "Couldn't check AD" is never a disable.
+			# C5: a disable needs a CURRENT pick - the stamp OnAdUserPicked set for the exact text in the box.
+			# Without one we OPEN the dropdown (and set an inline hint) and STOP; no modal, no "Check the name".
 			$needCheck = (-not $adCtx -or -not $adCtx.Stamp -or "$($adCtx.Stamp.Text)" -ne $adUser)
 			if ($needCheck) {
-				$r = Resolve-AdUserForTerminate $adUser
-				Show-LookupLabel $r
-				if ("$($r.State)" -eq 'Found') {
-					if ((("$adUser" -match '@') -or $r.ViaAddress) -and "$($r.Sam)".Trim()) { if ($adCtx) { $adCtx.Suppress = $true }; $adUserInput.Text = "$($r.Sam)"; if ($adCtx) { $adCtx.Suppress = $false } }
-					if ($adCtx -and "$($r.Sam)".Trim()) { $adCtx.Stamp = @{ Text = "$($adUserInput.Text)".Trim(); Sam = "$($r.Sam)" } }
-					Show-Notice 'Check the name' 'Check the name shown under AD user, then click Block again.' 'Info'
-				} else {
-					if ($adCtx) { $adCtx.Stamp = $null }
-					$kind = if ("$($r.State)" -eq 'Error' -or "$($r.State)" -eq 'Unavailable') { 'Error' } else { 'Warn' }
-					Show-Notice "Couldn't confirm the AD user" "$($r.Message)" $kind
-				}
+				Show-AdPickList $adUser
 				$progressBar1.Value = 0
 				return
 			}
-			# a current stamp exists: re-verify once more, it must still be Found with the same username
-			$r = Resolve-AdUserForTerminate $adCtx.Stamp.Text
-			Show-LookupLabel $r
+			# A current pick from a pasted email whose account DOESN'T carry that email: ask Yes/No (No is the
+			# default) every time Block is clicked while this pick stands. No keeps the pick and disables nothing.
+			if ($adCtx.Stamp.EmailMismatch) {
+				$pickSam = "$($adCtx.Stamp.Sam)"
+				$ans = Confirm-YesNo "Email doesn't match" "$($adCtx.Stamp.Name) ($pickSam) doesn't have the email $($adCtx.Stamp.EnteredEmail). Run anyway?" -DefaultNo
+				if (-not $ans) { $progressBar1.Value = 0; return }
+				if (-not $adCtx.Stamp -or "$($adCtx.Stamp.Sam)" -ne $pickSam -or "$($adCtx.Stamp.Text)" -ne $adUser) {
+					Show-AdPickList $adUser
+					$progressBar1.Value = 0
+					return
+				}
+			}
+			# Re-verify the picked sAMAccountName once more before disabling: it must still resolve, exactly, to
+			# the same account. On failure clear the pick and show an inline label (no modal).
+			$r = Resolve-AdUserForTerminate "$($adCtx.Stamp.Sam)"
 			if ("$($r.State)" -ne 'Found' -or "$($r.Sam)" -ne "$($adCtx.Stamp.Sam)") {
+				$sm = "$($adCtx.Stamp.Sam)"
 				if ($adCtx) { $adCtx.Stamp = $null }
-				Show-Notice "Couldn't confirm the AD user" 'The AD user could not be confirmed. Check the name under AD user and click Block again.' 'Warn'
+				Show-LookupLabel @{ State = 'Error'; Message = "Couldn't confirm $sm in AD - pick the person again." }
 				$progressBar1.Value = 0
 				return
 			}
@@ -2528,16 +2536,14 @@ function Terminate-Disable-ADAndEmailAccounts {
 	$form = New-DisableAccountsDialog
 	$emailInput = $form.FindName('EmailInput')
 	$adUserInput = $form.FindName('AdUserInput')
-	Enable-ADUserAutocomplete $adUserInput
-	# v3.4.13: confirmed, read-only AD lookup for the AD user box. Lookup runs on PASTE (debounced ~300ms)
-	# and on focus loss only - never per keystroke. Typing clears any confirmation; the Block click re-checks.
+	# v3.4.15: the AD user box is a pick-from-list picker (type a name/username or paste an email, see a list,
+	# pick the person). Picking is the confirmation and sets the stamp; Block without a pick only opens the list.
+	$script:AdPickModuleFailed = $false   # C2: a fresh dialog retries the AD module check
+	$adPicker = Enable-ADUserAutocomplete $adUserInput -AlwaysOn -PassThru -Finder { Find-AdUsersForTerminatePick $args[0] } -OnPick { OnAdUserPicked $args[0] }
 	$adUserStatus = $form.FindName('AdUserStatus')
-	Set-FieldWatermark $adUserInput 'Name, username or email'   # C2: override the autocomplete's watermark in this dialog
+	Set-FieldWatermark $adUserInput 'Name, username or email'   # override the picker's watermark in this dialog
 	$adCtx.OpenTenant = Get-TermTenantStamp                     # C7: snapshot the tenant at open
-	[System.Windows.DataObject]::AddPastingHandler($adUserInput, [System.Windows.DataObjectPastingEventHandler] { param($s, $e) StartAdPasteTimer })
-	$adLookupTimer.Add_Tick({ Invoke-AdLookup $true })
-	$adUserInput.Add_TextChanged({ OnAdUserTextChanged })
-	$adUserInput.Add_LostKeyboardFocus({ Invoke-AdLookup $false })
+	$adUserInput.Add_TextChanged({ OnAdUserTextChanged })       # any edit clears the current pick
 	Enable-RecipientAutocomplete $emailInput 'Mailbox'
 	$blockEmailCheck = $form.FindName('BlockEmailCheck')
 	$blockAdCheck = $form.FindName('BlockAdCheck')

@@ -35,11 +35,21 @@ $resolveFn = Fn $uiast 'Resolve-AdUserForTerminate'
 $harmlessFn = Fn $s1ast 'Test-HarmlessMemberError'
 $disableOneAdFn = Fn $s2ast 'Disable-OneAd'
 $autoReplyFn = Fn $s2ast 'Invoke-AutoReplyPrompt'
-$invokeLookupFn = Fn $s2ast 'Invoke-AdLookup'
+# v3.4.15: the paste-timer Invoke-AdLookup is gone. The AD user box is now a pick-from-list picker, so we
+# extract the picker's finder + address helpers (ui.ps1), the real Confirm-YesNo (ui.ps1), and the Terminate
+# OnAdUserPicked handler (the ONLY place a confirm stamp is set).
+$findFn = Fn $uiast 'Find-AdUsersForTerminatePick'
+$toPlainFn = Fn $uiast 'ConvertTo-PlainAddress'
+$testPickFn = Fn $uiast 'Test-PickAddress'
+$testSamFn = Fn $uiast 'Test-AdSamUsable'
+$confirmFn = Fn $uiast 'Confirm-YesNo'
+$onPickedFn = Fn $s2ast 'OnAdUserPicked'
+$showPickFn = Fn $s2ast 'Show-AdPickList'
+$textChangedFn = Fn $s2ast 'OnAdUserTextChanged'
 $astSingle = HandlerAst $s2ast 'OnBlockButtonClick' 'Disable-OneEmail $email'
 $astBulk = HandlerAst $s2ast 'OnDisableBulkButtonClick' 'Import-Csv $csv'
 $astMember = Fn $s2ast 'OnTermAddMemberClick'
-foreach ($p in @(@{N='Resolve-AdUserForTerminate';A=$resolveFn},@{N='Test-HarmlessMemberError';A=$harmlessFn},@{N='Disable-OneAd';A=$disableOneAdFn},@{N='Invoke-AutoReplyPrompt';A=$autoReplyFn},@{N='Invoke-AdLookup';A=$invokeLookupFn},@{N='OnBlockButtonClick single';A=$astSingle},@{N='OnDisableBulkButtonClick';A=$astBulk},@{N='OnTermAddMemberClick';A=$astMember})) {
+foreach ($p in @(@{N='Resolve-AdUserForTerminate';A=$resolveFn},@{N='Test-HarmlessMemberError';A=$harmlessFn},@{N='Disable-OneAd';A=$disableOneAdFn},@{N='Invoke-AutoReplyPrompt';A=$autoReplyFn},@{N='Find-AdUsersForTerminatePick';A=$findFn},@{N='ConvertTo-PlainAddress';A=$toPlainFn},@{N='Test-PickAddress';A=$testPickFn},@{N='Test-AdSamUsable';A=$testSamFn},@{N='Confirm-YesNo';A=$confirmFn},@{N='OnAdUserPicked';A=$onPickedFn},@{N='Show-AdPickList';A=$showPickFn},@{N='OnAdUserTextChanged';A=$textChangedFn},@{N='OnBlockButtonClick single';A=$astSingle},@{N='OnDisableBulkButtonClick';A=$astBulk},@{N='OnTermAddMemberClick';A=$astMember})) {
 	if (-not $p.A) { Write-Host "  FAIL  could not extract: $($p.N)" -ForegroundColor Red; exit 1 }
 }
 
@@ -196,8 +206,21 @@ $script:TenantNow = @{ Key = 'T'; Active = 'A'; Switching = $false }
 function Confirm-ADAvailable { return $true }
 function Test-SignedIn { return $true }
 function Get-TermTenantStamp { return $script:TenantNow }
-function Show-LookupLabel($r) { $script:Order.Add("label $($r.State)") }
+# v3.4.15: Show-LookupLabel now takes a {State;Message} hashtable (hint vs problem). Log both so the inline
+# text is assertable. (Legacy callers passed a resolve result, which also has .State/.Message - still fine.)
+function Show-LookupLabel($r) { $script:Order.Add("label $($r.State)"); $script:Order.Add("labeltext $($r.Message)") }
 function Reset-LookupStamp { if ($script:adCtx) { $script:adCtx.Stamp = $null }; if ($script:adUserStatus) { $script:adUserStatus.Text = ''; $script:adUserStatus.Visibility = 'Collapsed' } }
+function Test-ScriptRunBusy { param($ctl) return [bool]$script:Busy }
+$script:Busy = $false
+# the picker finder mock: returns $script:FindRows (default empty) and counts calls
+$script:FindRows = @(); $script:FindCalls = 0
+function Find-AdUsersForTerminatePick([string]$Text) { $script:FindCalls++; $script:Order.Add("find $("$Text".Trim())"); return @($script:FindRows) }
+# the picker-handle mock: counts Open calls and records the rows it was handed
+$script:OpenCalls = 0; $script:OpenRows = $null
+function New-PickerMock { $h = [pscustomobject]@{}; $h | Add-Member ScriptMethod Open { param($rows, $hint) $script:OpenCalls++; $script:OpenRows = @($rows); $script:Order.Add("open n=$(@($rows).Count)") } -Force; $h | Add-Member ScriptMethod Close { } -Force; return $h }
+# the Confirm-YesNo mock: returns $script:ConfirmAnswer and records title / -DefaultNo / message
+$script:ConfirmAnswer = $false; $script:ConfirmCalls = 0; $script:ConfirmSeen = $null
+function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '', [switch]$DefaultNo) { $script:ConfirmCalls++; $script:ConfirmSeen = @{ Title = $Title; Message = $Message; DefaultNo = [bool]$DefaultNo }; $script:Order.Add("confirm $Title"); return $script:ConfirmAnswer }
 function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }
 function Disable-OneAd { param($username) $script:Order.Add("disable-onead $username") }
 function Disable-OneEmail { param($email) $script:Order.Add("disable-oneemail $email"); Set-ItemStatus "${email}: removing MFA methods" }
@@ -217,6 +240,10 @@ $script:AddResult = @{ Added = @(); Failed = @() }
 function Invoke-AddMemberPrompt { param($email, $BarFrom = -1, $BarTo = -1) $script:Order.Add("addmember-open bf=$BarFrom bt=$BarTo"); return $script:AddResult }
 $script:AutoResult = @{ State = 'Skipped'; Reason = '' }
 function Invoke-AutoReplyPrompt { param($email) $script:Order.Add('autoreply-open'); return $script:AutoResult }
+# the REAL Terminate picker handlers (the only non-null stamp writer + the Block "no pick" list opener)
+. ([scriptblock]::Create($onPickedFn.Extent.Text))
+. ([scriptblock]::Create($showPickFn.Extent.Text))
+. ([scriptblock]::Create($textChangedFn.Extent.Text))
 
 function Fire($sb) {
 	$ErrorActionPreference = 'Continue'
@@ -231,51 +258,62 @@ function ResetH {
 	$script:Threw = $false; $script:LockThrow = $false
 	$script:ResolveMap = @{}; $script:AddResult = @{ Added = @(); Failed = @() }; $script:AutoResult = @{ State = 'Skipped'; Reason = '' }
 	$script:TenantNow = @{ Key = 'T'; Active = 'A'; Switching = $false }
+	$script:FindRows = @(); $script:FindCalls = 0; $script:OpenCalls = 0; $script:OpenRows = $null
+	$script:ConfirmAnswer = $false; $script:ConfirmCalls = 0; $script:ConfirmSeen = $null; $script:Busy = $false
 	$progressBar1.Value = 0
 }
 function Set-SingleControls([bool]$ad, [bool]$email, [string]$adText = 'bob', $stamp = $null, $openTenant = $null, [bool]$members = $false, [bool]$auto = $false) {
 	$script:emailInput = [pscustomobject]@{ Text = 'bob@contoso.com' }
-	$script:adUserInput = [pscustomobject]@{ Text = $adText }
+	$script:adUserInput = [pscustomobject]@{ Text = $adText; IsEnabled = $true }
 	$script:blockEmailCheck = [pscustomobject]@{ IsChecked = $email }
 	$script:blockAdCheck = [pscustomobject]@{ IsChecked = $ad }
 	$script:addMembersCheck = [pscustomobject]@{ IsChecked = $members }
 	$script:addAutoReplyCheck = [pscustomobject]@{ IsChecked = $auto }
 	$script:form = $script:TermWin
 	$script:adUserStatus = $null
+	$script:adPicker = New-PickerMock
 	$script:adCtx = [pscustomobject]@{ Stamp = $stamp; Suppress = $false; OpenTenant = $openTenant }
 }
 
-# ---- (g) the confirm stamp two-click gate ----
-Write-Host "(g) confirm stamp: no stamp -> lookup + label + stop (no disable); current stamp -> disable the sam"
-ResetH; $script:ResolveMap['bob'] = @{ State = 'Found'; Sam = 'bob'; DisplayName = 'Bob'; ViaAddress = $false; Message = 'Found: Bob (bob)' }
-Set-SingleControls -ad $true -email $false -adText 'bob'    # no stamp
+# ---- (g) the pick-to-confirm gate (v3.4.15: picking IS the confirmation; Block w/o a pick opens the list) ----
+Write-Host "(g) pick gate: no pick -> open the list + hint + stop (no disable, no popup); a current pick -> disable the sam"
+ResetH
+Set-SingleControls -ad $true -email $false -adText 'bob'    # no stamp (no pick yet)
+$script:FindRows = @(@{ Name = 'Bob'; Sam = 'bob'; Upn = 'bob@x'; Enabled = $true; How = 'username'; QueryText = 'bob'; QueryAddress = ''; IsInfo = $false; Pickable = $true; Reason = ''; Tag = '' })
 Fire $sbSingle
-Assert (Has $script:Order 'resolve bob') "first click runs the lookup"
-Assert (Has $script:Order 'label Found') "first click shows the label"
-Assert (-not (Has $script:Order 'disable-onead')) "first click disables NOTHING (click again)"
-Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Sam -eq 'bob') "a Found first click sets the stamp"
+Assert ($script:FindCalls -eq 1) "(B/g) a Block with no pick runs the finder once"
+Assert ($script:OpenCalls -eq 1) "(B/g) ...and opens the list once"
+Assert (Has $script:Order 'labeltext Pick the person from the list, then click Block.') "(B/g) the inline hint is set"
+Assert (-not (Has $script:Order 'popup')) "(B/g) no modal 'Check the name' popup"
+Assert (-not (Has $script:Order 'disable-onead')) "(B/g) a first click (no pick) disables NOTHING"
+Assert ($null -eq $script:adCtx.Stamp) "(B/g) a first click sets NO stamp (only a pick does)"
 
 ResetH; $script:ResolveMap['bob'] = @{ State = 'Found'; Sam = 'bob'; DisplayName = 'Bob'; ViaAddress = $false; Message = 'Found: Bob (bob)' }
-Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }   # current stamp
+Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob'; Name = 'Bob'; EmailMismatch = $false; EnteredEmail = '' }   # a current pick
 Fire $sbSingle
-Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead bob' }).Count -eq 1) "a current, re-verified stamp disables the sam exactly once"
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead bob' }).Count -eq 1) "(B/g) a current, re-verified pick disables the sam exactly once"
+Assert ($script:OpenCalls -eq 0) "(B/g) a current pick never opens the list"
 
 ResetH; $script:ResolveMap['bob'] = @{ State = 'Found'; Sam = 'OTHER'; DisplayName = 'X'; ViaAddress = $false; Message = 'Found: X (OTHER)' }
-Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob' }   # re-check returns a different sam
+Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'bob'; Sam = 'bob'; Name = 'Bob'; EmailMismatch = $false; EnteredEmail = '' }   # re-verify returns a different sam
 Fire $sbSingle
-Assert (-not (Has $script:Order 'disable-onead')) "a re-check that returns a different sam disables nothing"
-Assert ($null -eq $script:adCtx.Stamp) "the stale stamp is cleared"
+Assert (-not (Has $script:Order 'disable-onead')) "(B/g) a re-verify that returns a different sam disables nothing"
+Assert ($null -eq $script:adCtx.Stamp) "(B/g) the stale pick is cleared"
+Assert (Has $script:Order 'labeltext Couldn''t confirm bob in AD - pick the person again.') "(B/g) an inline 'pick again' label is shown"
 
-ResetH   # email only, no stamp needed
+ResetH   # email only, no pick needed
 Set-SingleControls -ad $false -email $true
 Fire $sbSingle
-Assert (-not (Has $script:Order 'resolve')) "Block email only never runs the AD lookup"
-Assert (Has $script:Order 'disable-oneemail bob@contoso.com') "Block email only disables the mailbox with no stamp"
+Assert (-not (Has $script:Order 'resolve')) "Block email only never re-verifies an AD user"
+Assert ($script:FindCalls -eq 0 -and $script:OpenCalls -eq 0) "Block email only never opens the AD list"
+Assert (Has $script:Order 'disable-oneemail bob@contoso.com') "Block email only disables the mailbox with no pick"
 
-ResetH; $script:ResolveMap['bob'] = @{ State = 'Found'; Sam = 'bob'; DisplayName = 'Bob'; ViaAddress = $false; Message = 'Found: Bob (bob)' }
-Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'STALE'; Sam = 'old' }   # stamp text != box
+ResetH
+Set-SingleControls -ad $true -email $false -adText 'bob' -stamp @{ Text = 'STALE'; Sam = 'old'; Name = 'Old'; EmailMismatch = $false; EnteredEmail = '' }   # pick text != box
+$script:FindRows = @(@{ Name = 'Bob'; Sam = 'bob'; Upn = 'bob@x'; Enabled = $true; How = 'username'; QueryText = 'bob'; QueryAddress = ''; IsInfo = $false; Pickable = $true; Reason = ''; Tag = '' })
 Fire $sbSingle
-Assert (-not (Has $script:Order 'disable-onead')) "a stamp whose text != the box re-runs the lookup and stops"
+Assert (-not (Has $script:Order 'disable-onead')) "a pick whose text != the box reopens the list and stops"
+Assert ($script:OpenCalls -eq 1) "...the list was reopened"
 
 # ---- (i) tenant gate ----
 Write-Host "(i) tenant gate: a switch / changed tenant stops email work before any change"
@@ -499,8 +537,8 @@ ClearLogs
 Fire $sbSingle
 Assert (-not (Has $script:Order 'disable-onead')) "(va) a second click with no edit disables no AD account"
 Assert (-not (Has $script:Order 'disable-oneemail')) "(va) a second click disables no mailbox"
-Assert (Has $script:Order 'resolve bob') "(va) the second click ran a fresh lookup"
-Assert (Has $script:Order 'popup Check the name') "(va) the second click took the 'Check the name' path"
+Assert ($script:OpenCalls -eq 1) "(va) the second click opened the list once"
+Assert (-not (Has $script:Order 'popup')) "(va) the second click shows NO modal (no 'Check the name')"
 
 # ---- (vb) Block email + AD: after a completed run, a second click does no email work and takes no lock ----
 Write-Host "(vb) Block email+AD: after a run, a second click disables no mailbox and takes no lock"
@@ -537,82 +575,334 @@ Assert ($script:Threw) "(vc2) the notice throw propagated out of the handler"
 Assert ($null -eq $script:adCtx.Stamp) "(vc2) the stamp is still cleared when a notice throws after the run"
 Assert (Has $script:LockLog 'unlock') "(vc2) Unlock still ran"
 
-# ---- (vd) after the reset, a fresh two-click confirmation works again ----
-Write-Host "(vd) after the reset, a fresh confirmation (click, then click again) disables once"
+# ---- (vd) after a run clears the pick, the picker still works: open the list, pick, then Block disables once ----
+Write-Host "(vd) after the reset, a fresh pick (open list -> pick -> Block) disables once"
 ResetH; $script:ResolveMap['bob'] = (FoundRes 'bob')
-Set-SingleControls -ad $true -email $false -adText 'bob'   # no stamp
+Set-SingleControls -ad $true -email $false -adText 'bob'   # no pick
+$script:FindRows = @(@{ Name = 'Bob'; Sam = 'bob'; Upn = 'bob@x'; Enabled = $true; How = 'username'; QueryText = 'bob'; QueryAddress = ''; IsInfo = $false; Pickable = $true; Reason = ''; Tag = '' })
 Fire $sbSingle
-Assert (-not (Has $script:Order 'disable-onead')) "(vd) the first click only confirms, it disables nothing"
-Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Sam -eq 'bob') "(vd) the first click sets a fresh stamp"
+Assert (-not (Has $script:Order 'disable-onead')) "(vd) the first click (no pick) disables nothing"
+Assert ($script:OpenCalls -eq 1 -and $null -eq $script:adCtx.Stamp) "(vd) the first click opens the list and sets no pick"
+# the user now picks the person from the list
+OnAdUserPicked @{ Name = 'Bob'; Sam = 'bob'; How = 'username'; QueryAddress = ''; IsInfo = $false; Pickable = $true }
+Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Sam -eq 'bob') "(vd) picking sets the confirm stamp"
 ClearLogs
 Fire $sbSingle
-Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead bob' }).Count -eq 1) "(vd) the second click disables once"
-Assert ($null -eq $script:adCtx.Stamp) "(vd) that run clears the stamp again"
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead bob' }).Count -eq 1) "(vd) Block right after the pick disables once"
+Assert ($null -eq $script:adCtx.Stamp) "(vd) that run clears the pick again"
 
 # ---- (ve) the bulk handler never touches the confirm stamp ----
 Write-Host "(ve) the bulk handler never reads or writes the confirm stamp"
 Assert ($astBulk.Extent.Text -notmatch '\$adCtx\.Stamp') "(ve) OnDisableBulkButtonClick makes 0 reads/writes of `$adCtx.Stamp"
 
-# ---- (vf) C4 via the REAL Invoke-AdLookup: a Found pasted email becomes the username; a Mismatch leaves it ----
-Write-Host "(vf) C4: a pasted email that resolves is rewritten to the sAMAccountName (not only ViaAddress)"
-Remove-Item function:Resolve-AdUserForTerminate -ErrorAction SilentlyContinue
-function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }
-. ([scriptblock]::Create($invokeLookupFn.Extent.Text))
-function Set-LookupControls([string]$boxText) {
-	$script:Order = [System.Collections.Generic.List[string]]::new()
-	$script:adUserInput = [pscustomobject]@{ Text = $boxText }
-	$script:blockAdCheck = [pscustomobject]@{ IsChecked = $true }
-	$script:adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null }
-	$script:adUserStatus = $null
-	$script:adLookupTimer = [pscustomobject]@{}
-	$script:adLookupTimer | Add-Member ScriptMethod Stop { } -Force
-	$script:adLookupTimer | Add-Member ScriptMethod Start { } -Force
-}
-# name part 'jsmith' Found directly (ViaAddress $false) - the old code would NOT have replaced the box
-Set-LookupControls 'jsmith@contoso.com'
-$script:ResolveMap = @{ 'jsmith@contoso.com' = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J Smith'; ViaAddress = $false; Message = 'Found: J Smith (jsmith)' } }
-Invoke-AdLookup $true
-Assert ($script:adUserInput.Text -eq 'jsmith') "(vf) a pasted email whose name part is Found becomes the sAMAccountName"
-Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Text -eq 'jsmith' -and $script:adCtx.Stamp.Sam -eq 'jsmith') "(vf) the stamp is the resolved username"
-Assert (Has $script:Order 'label Found') "(vf) the label shows Found"
-Set-LookupControls 'jsmith@contoso.com'
-$script:ResolveMap = @{ 'jsmith@contoso.com' = @{ State = 'Mismatch'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = 'That username belongs to a different account' } }
-Invoke-AdLookup $true
-Assert ($script:adUserInput.Text -eq 'jsmith@contoso.com') "(vf) a Mismatch paste leaves the box unchanged"
-Assert ($null -eq $script:adCtx.Stamp) "(vf) a Mismatch paste sets no stamp"
+# ===================================================================================================
+#  PART E - v3.4.15: the pick-from-list picker; OnAdUserPicked; the email "doesn't match" Yes/No gate;
+#  the real finder (ConvertTo-PlainAddress / Test-PickAddress / Test-AdSamUsable / Find-AdUsersForTerminatePick);
+#  and the real Confirm-YesNo -DefaultNo.
+# ===================================================================================================
+Write-Host ""
+Write-Host "PART E (v3.4.15): the AD user picker, the email mismatch gate, the real finder, Confirm-YesNo -DefaultNo"
 
-# ---- (vf2) C4 on the Block-click path: the first click rewrites the pasted email, the second click disables ----
-Write-Host "(vf2) Block-click: the first click rewrites the pasted email; the second disables the username once"
-ResetH
-$script:ResolveMap = @{
-	'jsmith@contoso.com' = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J Smith'; ViaAddress = $false; Message = 'Found: J Smith (jsmith)' }
-	'jsmith'             = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J Smith'; ViaAddress = $false; Message = 'Found: J Smith (jsmith)' }
-}
-Set-SingleControls -ad $true -email $false -adText 'jsmith@contoso.com'   # no stamp
-Fire $sbSingle
-Assert ($script:adUserInput.Text -eq 'jsmith') "(vf2) the first click rewrites the pasted email to the username"
-Assert ($script:adCtx.Stamp -and $script:adCtx.Stamp.Text -eq 'jsmith' -and $script:adCtx.Stamp.Sam -eq 'jsmith') "(vf2) the first click stamps the resolved username"
-Assert (-not (Has $script:Order 'disable-onead')) "(vf2) the first click disables no AD account"
-Assert (-not (Has $script:Order 'disable-oneemail')) "(vf2) the first click disables no mailbox"
-ClearLogs
-Fire $sbSingle
-Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead jsmith' }).Count -eq 1) "(vf2) the second click disables the resolved username once"
+# honor a Busy flag now (PART D forced it false); OnAdUserPicked must no-op while a run is busy
+function Test-ScriptRunBusy { param($ctl) return [bool]$script:Busy }
 
-# ---- (vg) the real Invoke-AdLookup: LostFocus never stamps; a result for changed text is dropped ----
-Write-Host "(vg) the real Invoke-AdLookup: LostFocus never stamps; a stale result (text changed mid-lookup) is dropped"
-Set-LookupControls 'jsmith'
-$script:ResolveMap = @{ 'jsmith' = @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J'; ViaAddress = $false; Message = 'Found: J (jsmith)' } }
-Invoke-AdLookup $false   # LostFocus
-Assert ($null -eq $script:adCtx.Stamp) "(vg) a LostFocus Found sets no stamp"
-Assert ($script:adUserInput.Text -eq 'jsmith') "(vg) LostFocus never changes the box"
-Assert (Has $script:Order 'label Found') "(vg) LostFocus still shows the label"
-Set-LookupControls 'jsmith'
-Remove-Item function:Resolve-AdUserForTerminate -ErrorAction SilentlyContinue
-function Resolve-AdUserForTerminate([string]$Text) { $script:adUserInput.Text = 'edited'; return @{ State = 'Found'; Sam = 'jsmith'; DisplayName = 'J'; ViaAddress = $false; Message = 'Found' } }
-Invoke-AdLookup $true   # the box text changes WHILE the lookup runs
-Assert (-not (Has $script:Order 'label')) "(vg) a result for text that changed mid-lookup shows no label"
-Assert ($null -eq $script:adCtx.Stamp) "(vg) a stale result sets no stamp"
-Assert ($script:adUserInput.Text -eq 'edited') "(vg) the box keeps the user's newer text"
+# ---- (a) pick then Block: OnAdUserPicked sets the box + stamp; Block disables once, no popup ----
+Write-Host "(a) a matching pick then Block: disables the sam once, no Confirm-YesNo"
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $false -adText 'something'
+OnAdUserPicked @{ Name = 'J Smith'; Sam = 'jsmith'; How = 'username'; QueryAddress = ''; IsInfo = $false; Pickable = $true }
+Assert ($script:adUserInput.Text -eq 'jsmith') "(a) picking sets the box to the sam"
+Assert ($script:adCtx.Stamp.Sam -eq 'jsmith' -and $script:adCtx.Stamp.Text -eq 'jsmith' -and -not $script:adCtx.Stamp.EmailMismatch) "(a) picking stamps the sam (no mismatch)"
+Fire $sbSingle
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead jsmith' }).Count -eq 1) "(a) Block disables the picked sam once"
+Assert ($script:ConfirmCalls -eq 0) "(a) a matching pick never asks the email Yes/No"
+Assert (-not (Has $script:Order 'confirm') -and -not (Has $script:Order 'open ')) "(a) no mismatch confirm, no list opened"
+
+# ---- (d2-pick) a username-only pick (the account lacks the pasted email) stamps EmailMismatch=true ----
+Write-Host "(d2) a username-only pick stamps EmailMismatch=true with the entered address"
+ResetH; Set-SingleControls -ad $true -email $false -adText 'jsmith@contoso.com'
+OnAdUserPicked @{ Name = 'J Smith'; Sam = 'jsmith'; How = 'username'; QueryAddress = 'jsmith@contoso.com'; IsInfo = $false; Pickable = $true }
+Assert ($script:adCtx.Stamp.EmailMismatch -and $script:adCtx.Stamp.EnteredEmail -eq 'jsmith@contoso.com') "(d2) username-only -> EmailMismatch true, EnteredEmail kept"
+ResetH; Set-SingleControls -ad $true -email $false -adText 'jsmith@contoso.com'
+OnAdUserPicked @{ Name = 'J Smith'; Sam = 'jsmith'; How = 'email'; QueryAddress = 'jsmith@contoso.com'; IsInfo = $false; Pickable = $true }
+Assert (-not $script:adCtx.Stamp.EmailMismatch -and $script:adCtx.Stamp.EnteredEmail -eq '') "(d2) a verified-email pick -> no mismatch, no entered email"
+
+# ---- (f2/g) OnAdUserPicked ignores info rows, non-pickable rows, empty Sam, a disabled box, and a busy run ----
+Write-Host "(f2/g) OnAdUserPicked ignores info/non-pickable/empty-sam/disabled/busy"
+ResetH; Set-SingleControls -ad $true -email $false -adText 'jo'
+OnAdUserPicked @{ Name = ''; Sam = ''; IsInfo = $true; Pickable = $false; Reason = 'No AD user found for that'; How = 'username'; QueryAddress = '' }
+Assert ($null -eq $script:adCtx.Stamp -and $script:adUserInput.Text -eq 'jo') "(f2) an info row picks nothing and leaves the box"
+OnAdUserPicked @{ Name = 'Bad'; Sam = 'has space'; IsInfo = $false; Pickable = $false; Reason = 'unusable'; How = 'username'; QueryAddress = '' }
+Assert ($null -eq $script:adCtx.Stamp) "(f2) a non-pickable row picks nothing"
+OnAdUserPicked @{ Name = 'X'; Sam = ''; IsInfo = $false; Pickable = $true; How = 'username'; QueryAddress = '' }
+Assert ($null -eq $script:adCtx.Stamp) "(f2) an empty-sam row picks nothing"
+$script:Busy = $true
+OnAdUserPicked @{ Name = 'Bob'; Sam = 'bob'; IsInfo = $false; Pickable = $true; How = 'username'; QueryAddress = '' }
+Assert ($null -eq $script:adCtx.Stamp) "(g) a pick while a run is busy does nothing"
+$script:Busy = $false
+$script:adUserInput.IsEnabled = $false
+OnAdUserPicked @{ Name = 'Bob'; Sam = 'bob'; IsInfo = $false; Pickable = $true; How = 'username'; QueryAddress = '' }
+Assert ($null -eq $script:adCtx.Stamp) "(g) a pick while the box is disabled does nothing"
+
+# ---- (b/p) editing the box clears the pick (flag and entered email too) ----
+Write-Host "(b/p) a text change clears the pick, including the mismatch flag and the entered email"
+ResetH; Set-SingleControls -ad $true -email $false -adText 'jsmith'
+$script:adCtx.Stamp = @{ Text = 'jsmith'; Sam = 'jsmith'; Name = 'J'; EmailMismatch = $true; EnteredEmail = 'jsmith@contoso.com' }
+OnAdUserTextChanged
+Assert ($null -eq $script:adCtx.Stamp) "(b/p) a non-suppressed text change clears the whole stamp"
+$script:adCtx.Stamp = @{ Text = 'jsmith'; Sam = 'jsmith' }; $script:adCtx.Suppress = $true
+OnAdUserTextChanged
+Assert ($null -ne $script:adCtx.Stamp) "(b/p) a suppressed change (our own box-set) keeps the pick"
+
+# ---- (m) a mismatch pick + Yes: Block disables the SAM only (nothing from the email); Confirm got the details ----
+Write-Host "(m) mismatch pick + Yes -> disable the sam only; Confirm-YesNo saw the name, sam, address, -DefaultNo"
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $false -adText 'jsmith' -stamp @{ Text = 'jsmith'; Sam = 'jsmith'; Name = 'J Smith'; EmailMismatch = $true; EnteredEmail = 'jsmith@contoso.com' }
+$script:ConfirmAnswer = $true
+Fire $sbSingle
+Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead jsmith' }).Count -eq 1) "(m) Yes disables the picked sam once"
+Assert ($script:ConfirmSeen.Title -eq "Email doesn't match" -and $script:ConfirmSeen.DefaultNo) "(m) Confirm-YesNo used the right title and -DefaultNo"
+Assert ($script:ConfirmSeen.Message -like '*J Smith*' -and $script:ConfirmSeen.Message -like '*jsmith*' -and $script:ConfirmSeen.Message -like '*jsmith@contoso.com*') "(m) the message names the name, sam and entered address"
+
+# ---- (n) a mismatch pick + No (email also ticked): nothing runs, no lock, the pick is kept, and it asks again ----
+Write-Host "(n) mismatch pick + No -> 0 disables, 0 lock, the pick is KEPT, the next Block asks again"
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $true -adText 'jsmith' -stamp @{ Text = 'jsmith'; Sam = 'jsmith'; Name = 'J Smith'; EmailMismatch = $true; EnteredEmail = 'jsmith@contoso.com' }
+$script:ConfirmAnswer = $false
+Fire $sbSingle
+Assert (-not (Has $script:Order 'disable-onead') -and -not (Has $script:Order 'disable-oneemail')) "(n) No disables neither AD nor the mailbox"
+Assert ($script:LockLog.Count -eq 0) "(n) No takes no lock"
+Assert ($null -ne $script:adCtx.Stamp -and $script:adCtx.Stamp.EmailMismatch) "(n) the mismatch pick is kept after No"
+$before = $script:ConfirmCalls; Fire $sbSingle
+Assert ($script:ConfirmCalls -eq ($before + 1)) "(n) the next Block asks Yes/No again (no 'don't ask again')"
+
+# ---- (n2) the Confirm window closed == No (same mock result): same outcome ----
+Write-Host "(n2) a closed Confirm window behaves like No"
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $true -adText 'jsmith' -stamp @{ Text = 'jsmith'; Sam = 'jsmith'; Name = 'J Smith'; EmailMismatch = $true; EnteredEmail = 'jsmith@contoso.com' }
+$script:ConfirmAnswer = $false   # -DefaultNo: a closed window returns $false
+Fire $sbSingle
+Assert (-not (Has $script:Order 'disable-onead') -and $script:LockLog.Count -eq 0 -and $null -ne $script:adCtx.Stamp) "(n2) a closed window disables nothing, locks nothing, keeps the pick"
+
+# ---- (o) a matching-email pick and a typed-username pick both run with 0 Confirm-YesNo ----
+Write-Host "(o) a non-mismatch pick never asks Yes/No and Block runs once"
+foreach ($st in @(@{ Text = 'jsmith'; Sam = 'jsmith'; Name = 'J'; EmailMismatch = $false; EnteredEmail = '' }, @{ Text = 'bob'; Sam = 'bob'; Name = 'B'; EmailMismatch = $false; EnteredEmail = '' })) {
+	ResetH; $script:ResolveMap[$st.Sam] = (FoundRes $st.Sam)
+	Set-SingleControls -ad $true -email $false -adText $st.Text -stamp $st
+	Fire $sbSingle
+	Assert ($script:ConfirmCalls -eq 0 -and (@($script:Order | Where-Object { $_ -eq "disable-onead $($st.Sam)" }).Count -eq 1)) "(o) '$($st.Sam)': 0 Confirm, disables once"
+}
+
+# ---- (r) Yes but the re-verify returns a different sam: 0 disables, pick cleared; order Confirm -> re-verify -> Lock ----
+Write-Host "(r) Yes then a failing re-verify -> 0 disables, pick cleared; the order is Confirm, re-verify, then Lock"
+ResetH; $script:ResolveMap['jsmith'] = @{ State = 'Found'; Sam = 'DIFFERENT'; DisplayName = 'X'; ViaAddress = $false; Message = 'Found: X (DIFFERENT)' }
+Set-SingleControls -ad $true -email $false -adText 'jsmith' -stamp @{ Text = 'jsmith'; Sam = 'jsmith'; Name = 'J Smith'; EmailMismatch = $true; EnteredEmail = 'jsmith@contoso.com' }
+$script:ConfirmAnswer = $true
+Fire $sbSingle
+Assert (-not (Has $script:Order 'disable-onead')) "(r) a failing re-verify disables nothing"
+Assert ($null -eq $script:adCtx.Stamp) "(r) the pick is cleared when the re-verify fails"
+$iConfirm = $script:Order.IndexOf('confirm Email doesn''t match'); $iResolve = $script:Order.IndexOf('resolve jsmith'); $iLock = ($script:Order | ForEach-Object { $_ } | Where-Object { $_ -like 'lock *' } | Select-Object -First 1)
+Assert ($iConfirm -ge 0 -and $iResolve -gt $iConfirm) "(r) Confirm-YesNo runs before the re-verify"
+Assert ($null -eq $iLock) "(r) nothing was locked (the re-verify failed before Lock)"
+
+# ---- (q) no new output carries the address, name or sam (AST over the new source + a sentinel run) ----
+Write-Host "(q) the new picker code never logs the address, name or sam; the sentinel only reaches Confirm-YesNo"
+$newSrc = $findFn.Extent.Text + "`n" + $toPlainFn.Extent.Text + "`n" + $testPickFn.Extent.Text + "`n" + $onPickedFn.Extent.Text + "`n" + $showPickFn.Extent.Text
+$writeRx = '(?im)(Write-Host|Write-Output|Write-Verbose|Write-Warning|Write-Information|Set-ItemStatus).*(\$Text|\$Addr|\$row\.|QueryAddress|\.Sam|\.Name)'
+Assert ($newSrc -notmatch $writeRx) "(q) no Write-*/Set-ItemStatus in the new picker code carries the address/name/sam"
+# a live mismatch run with a sentinel address + name, capturing Write-Host, proves the sentinel only reaches Confirm
+$script:HostLog2 = [System.Collections.Generic.List[string]]::new()
+function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $script:HostLog2.Add(($a -join ' ')) }
+ResetH; $script:ResolveMap['zzuser'] = (FoundRes 'zzuser')
+Set-SingleControls -ad $true -email $false -adText 'zzuser' -stamp @{ Text = 'zzuser'; Sam = 'zzuser'; Name = 'Zephyr Sentinel'; EmailMismatch = $true; EnteredEmail = 'zz-sentinel@contoso.com' }
+$script:ConfirmAnswer = $false
+Fire $sbSingle
+Remove-Item function:Write-Host -ErrorAction SilentlyContinue
+$leaked = @($script:HostLog2 | Where-Object { $_ -like '*zz-sentinel@contoso.com*' -or $_ -like '*Zephyr Sentinel*' })
+Assert ($leaked.Count -eq 0) "(q) the sentinel address/name never reached Write-Host" "leaked=$($leaked -join '|')"
+Assert ($script:ConfirmSeen.Message -like '*zz-sentinel@contoso.com*') "(q) the entered address appears only in the Confirm-YesNo message"
+
+# ===================================================================================================
+#  PART F - the REAL finder + address helpers (swap OUT the Find mock)
+# ===================================================================================================
+Write-Host ""
+Write-Host "PART F (v3.4.15): the real Find-AdUsersForTerminatePick + ConvertTo-PlainAddress + Test-PickAddress + Test-AdSamUsable"
+Remove-Item function:Find-AdUsersForTerminatePick -ErrorAction SilentlyContinue
+. ([scriptblock]::Create($testSamFn.Extent.Text))
+. ([scriptblock]::Create($toPlainFn.Extent.Text))
+. ([scriptblock]::Create($testPickFn.Extent.Text))
+. ([scriptblock]::Create($findFn.Extent.Text))
+
+$script:ADU = @{}; $script:ADUFilters = $null; $script:ADUCalls = 0; $script:ADUThrow = $false; $script:ModuleOk = $true; $script:ModuleChecks = 0
+$script:PickCalls = 0
+function U2($sam, $dn, $upn, $mail, $proxies) { [pscustomobject]@{ SamAccountName = $sam; DisplayName = $dn; UserPrincipalName = $upn; mail = $mail; proxyAddresses = $proxies; Enabled = $true } }
+function Test-ADModule { $script:ModuleChecks++; return $script:ModuleOk }
+function Test-PickAddress([string]$Addr, [string]$Original) { $script:PickCalls++; return (Test-PickAddressReal $Addr $Original) }
+$testPickReal = [scriptblock]::Create(($testPickFn.Extent.Text -replace 'function\s+Test-PickAddress', 'function Test-PickAddressReal')); . $testPickReal
+function Get-ADUser {
+	param($Filter, $LDAPFilter, $ResultSetSize, $Properties, $Identity, $ErrorAction)
+	$script:ADUCalls++
+	$script:ADUFilters.Add("$Filter$LDAPFilter")
+	if ($script:ADUThrow) { throw 'the server is not operational' }
+	if ("$Filter" -match "^(\w+)\s+-eq\s+'(.*)'$") {
+		$field = $Matches[1].ToLower(); $val = ($Matches[2] -replace "''", "'").ToLower()
+		if ($field -eq 'proxyaddresses') { $val = $val -replace '^smtp:', '' }   # key proxy hits by the bare address
+		if ($script:ADU.ContainsKey("$field=$val")) { return @($script:ADU["$field=$val"]) }
+	} elseif ("$LDAPFilter" -match '^\(anr=') {
+		if ($script:ADU.ContainsKey('anr')) { return @($script:ADU['anr']) }
+	}
+	return @()
+}
+function RF { $script:ADU = @{}; $script:ADUFilters = [System.Collections.Generic.List[string]]::new(); $script:ADUCalls = 0; $script:ADUThrow = $false; $script:ModuleOk = $true; $script:PickCalls = 0; $script:AdPickModuleFailed = $false }
+
+# ---- (d) a pasted email in several shapes resolves to the account via UPN/mail/proxy ----
+Write-Host "(d) a pasted email (Outlook form, trailing ';', trailing/leading zero-width) finds the account; How='email'"
+foreach ($paste in @('John Smith <jsmith@contoso.com>', 'jsmith@contoso.com;', "jsmith@contoso.com$([char]0x200B)", "$([char]0xFEFF)jsmith@contoso.com")) {
+	RF
+	# UPN differs (jsmith@corp.local), mail is empty, the proxy carries the pasted address -> found via proxy, How 'email'
+	$script:ADU['proxyaddresses=jsmith@contoso.com'] = @(U2 'jsmith' 'J Smith' 'jsmith@corp.local' '' @('SMTP:jsmith@contoso.com'))
+	$rows = @(Find-AdUsersForTerminatePick $paste)
+	$pick = @($rows | Where-Object { $_.Sam -eq 'jsmith' })
+	Assert ($pick.Count -eq 1 -and $pick[0].How -eq 'email' -and $pick[0].QueryAddress -eq 'jsmith@contoso.com') "(d) '$paste' -> a jsmith row, How email, QueryAddress cleaned" "rows=$(@($rows | ForEach-Object { $_.Sam + ':' + $_.How }) -join ',')"
+}
+
+# ---- (d2) username-only (sam = name part, address on no account) tags the row username-only, How='username' ----
+Write-Host "(d2) the address on no account but sam=name part -> a username-only row"
+RF
+$script:ADU['userprincipalname=jsmith@contoso.com'] = @(); $script:ADU['mail=jsmith@contoso.com'] = @(); $script:ADU['proxyaddresses=jsmith@contoso.com'] = @()
+$script:ADU['samaccountname=jsmith'] = @(U2 'jsmith' 'J Smith' 'jsmith@corp.local' '' @())
+$rows = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com')
+$u = @($rows | Where-Object { $_.Sam -eq 'jsmith' })
+Assert ($u.Count -eq 1 -and $u[0].How -eq 'username' -and $u[0].QueryAddress -eq 'jsmith@contoso.com' -and $u[0].Tag -like '*username only*') "(d2) a username-only row: How username, the entered address kept, tagged"
+# the address ALSO on a different account -> both rows, the address match first
+RF
+$script:ADU['userprincipalname=jsmith@contoso.com'] = @(U2 'other' 'Someone Else' 'jsmith@contoso.com' '' @())
+$script:ADU['mail=jsmith@contoso.com'] = @(); $script:ADU['proxyaddresses=jsmith@contoso.com'] = @()
+$script:ADU['samaccountname=jsmith'] = @(U2 'jsmith' 'J Smith' 'jsmith@corp.local' '' @())
+$rows = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com')
+Assert ($rows.Count -ge 2 -and $rows[0].How -eq 'email' -and $rows[0].Sam -eq 'other') "(d2) the verified address match is listed first"
+
+# ---- (e) every exact filter is '-eq' with the quote doubled, ResultSetSize<=2; Test-PickAddress runs before each ----
+Write-Host "(e) exact filters are -eq with '' doubling and ResultSetSize<=2; no -Identity/-LDAPFilter; PickAddress gated"
+RF
+$script:ADU["userprincipalname=o'brien@x.com"] = @(U2 'obrien' "O'Brien" "o'brien@x.com" '' @())
+$rows = @(Find-AdUsersForTerminatePick "o'brien@x.com")
+Assert (@($script:ADUFilters | Where-Object { $_ -eq "UserPrincipalName -eq 'o''brien@x.com'" }).Count -eq 1) "(e) the UPN filter doubles the quote" "filters=$($script:ADUFilters -join '|')"
+Assert ($findFn.Extent.Text -notmatch '(?i)-Identity') "(e) the finder never uses -Identity"
+Assert (@([regex]::Matches($findFn.Extent.Text, '(?i)-LDAPFilter')).Count -eq 1 -and $findFn.Extent.Text -match '(?i)-LDAPFilter\s+"\(anr=') "(e) the only -LDAPFilter is the escaped (anr=...) name query, never raw text"
+Assert ($findFn.Extent.Text -notmatch '(?i)-Filter\s+\*') "(e) no '-Filter *' catch-all in the finder"
+Assert ($findFn.Extent.Text -match '(?i)-ResultSetSize\s+2') "(e) the finder caps exact queries at ResultSetSize 2"
+Assert ($script:PickCalls -ge 1) "(e) Test-PickAddress runs before the exact queries"
+
+# ---- (e2) the allow-list: junk pastes make one info row and 0 Get-ADUser calls ----
+Write-Host "(e2) junk email pastes -> one info row, 0 Get-ADUser calls"
+foreach ($bad in @('a@x.com b@x.com', "a$([char]0x01)@x.com", "a$([char]0x200B)b@x.com", 'a b@x.com', 'a*@x.com', 'a\b@x.com', 'a(b@x.com', ('a' * 250 + '@x.com'))) {
+	RF; $rows = @(Find-AdUsersForTerminatePick $bad)
+	Assert ($rows.Count -eq 1 -and $rows[0].IsInfo -and $script:ADUCalls -eq 0) "(e2) '$([regex]::Escape($bad).Substring(0,[Math]::Min(18,$bad.Length)))...' -> 1 info row, 0 queries" "calls=$($script:ADUCalls) rows=$($rows.Count)"
+}
+RF; $rows = @(Find-AdUsersForTerminatePick "jo$([char]0x01)hn")   # a no-@ text with a control char
+Assert ($rows.Count -eq 1 -and $rows[0].IsInfo -and $script:ADUCalls -eq 0) "(e2) a no-@ text with a control char -> info row, 0 queries"
+
+# ---- (e3) parity: the extracted nested Test-UsableSam vs the new Test-AdSamUsable agree on a table ----
+Write-Host "(e3) Test-AdSamUsable matches Resolve's nested Test-UsableSam byte-for-byte in behavior"
+$nested = $resolveFn.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Test-UsableSam' }, $true)
+Assert ($null -ne $nested) "(e3) the nested Test-UsableSam was found in Resolve"
+. ([scriptblock]::Create($nested.Extent.Text))
+$cases = @('', 'ok', ('a' * 21), ' lead', 'trail ', "ab$([char]0x01)cd", 'a@b', 'a"b', 'a/b', 'a\b', 'a[b', 'a]b', 'a:b', 'a;b', 'a|b', 'a=b', 'a,b', 'a+b', 'a*b', 'a?b', 'a<b', 'a>b', 'S-1-5-21-1-2-3', '{0d8f5a1b-1c2d-3e4f-5a6b-7c8d9e0f1a2b}', 'normal')
+$mismatch = @($cases | Where-Object { [bool](Test-UsableSam $_) -ne [bool](Test-AdSamUsable $_) })
+Assert ($mismatch.Count -eq 0) "(e3) the two agree on every case" "disagree=$($mismatch -join '|')"
+Assert ($resolveFn.Extent.Text -eq $rtext) "(e3) Resolve-AdUserForTerminate was not edited"
+
+# ---- (e4) an unrelated account from an address query is never tagged 'email' ----
+Write-Host "(e4) an address query returning an unrelated account is dropped, never 'email'"
+RF
+$script:ADU['userprincipalname=jsmith@contoso.com'] = @(U2 'other' 'Someone' 'someone@else.com' 'someone@else.com' @())   # doesn't carry the address
+$script:ADU['mail=jsmith@contoso.com'] = @(); $script:ADU['proxyaddresses=jsmith@contoso.com'] = @(); $script:ADU['samaccountname=jsmith'] = @()
+$rows = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com')
+Assert (@($rows | Where-Object { $_.How -eq 'email' }).Count -eq 0) "(e4) no 'email' row for an account that lacks the address"
+# proxy match is case-insensitive like AD
+RF
+$script:ADU['userprincipalname=jsmith@contoso.com'] = @(); $script:ADU['mail=jsmith@contoso.com'] = @()
+$script:ADU['proxyaddresses=jsmith@contoso.com'] = @(U2 'jsmith' 'J' 'jsmith@corp.local' '' @('SMTP:JSMITH@CONTOSO.COM'))
+$rows = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com')
+Assert (@($rows | Where-Object { $_.Sam -eq 'jsmith' -and $_.How -eq 'email' }).Count -eq 1) "(e4) a proxy address matches case-insensitively"
+
+# ---- (e5) an address query that returns only an unrelated account -> the 'couldn't verify' info row ----
+Write-Host "(e5) all address rows dropped -> 'Couldn't verify that email...' info, not 'No AD user found'"
+RF
+$script:ADU['userprincipalname=jsmith@contoso.com'] = @(U2 'other' 'Someone' 'someone@else.com' 'someone@else.com' @())
+$script:ADU['mail=jsmith@contoso.com'] = @(); $script:ADU['proxyaddresses=jsmith@contoso.com'] = @(); $script:ADU['samaccountname=jsmith'] = @()
+$rows = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com')
+Assert ($rows.Count -eq 1 -and $rows[0].IsInfo -and $rows[0].Reason -like "*verify that email*") "(e5) the info row says couldn't verify" "reason=$($rows[0].Reason)"
+
+# ---- (h) a throwing Get-ADUser -> "Couldn't check AD" info (never "not found"); a failed module check is cached ----
+Write-Host "(h) AD errors -> 'Couldn't check AD' info (both paths); a failed module check is cached (one import)"
+RF; $script:ADUThrow = $true
+$rows = @(Find-AdUsersForTerminatePick 'jsmith')          # username path
+Assert ($rows.Count -eq 1 -and $rows[0].IsInfo -and $rows[0].Reason -like "Couldn't check AD*" -and $rows[0].Reason -notlike '*server is not operational*') "(h) a username-path throw -> 'Couldn't check AD', no raw text"
+RF; $script:ADUThrow = $true
+$rows = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com')   # address path
+Assert ($rows.Count -eq 1 -and $rows[0].IsInfo -and $rows[0].Reason -like "Couldn't check AD*") "(h) an address-path throw -> 'Couldn't check AD'"
+# a no-hit username is "No AD user found", never an error
+RF; $rows = @(Find-AdUsersForTerminatePick 'ghost')
+Assert ($rows.Count -eq 1 -and $rows[0].IsInfo -and $rows[0].Reason -like '*No AD user found*') "(h) a real no-hit says 'No AD user found'"
+# a cached module failure: three finder calls, one Test-ADModule import attempt
+RF; $script:ModuleOk = $false; $script:ModuleChecks = 0
+$null = Find-AdUsersForTerminatePick 'jsmith'; $null = Find-AdUsersForTerminatePick 'jsmith2'; $r3 = @(Find-AdUsersForTerminatePick 'jsmith3')
+Assert ($script:ModuleChecks -eq 1) "(h) the failed module check is cached (checked once across three finder calls)" "checks=$($script:ModuleChecks)"
+Assert ($r3.Count -eq 1 -and $r3[0].IsInfo -and $r3[0].Reason -like "*isn't available*") "(h) each call still returns the 'module isn't available' info row"
+# under 2 chars -> empty (no list, never 'not found')
+RF; $rows = @(Find-AdUsersForTerminatePick 'a')
+Assert ($rows.Count -eq 0 -and $script:ADUCalls -eq 0) "(h) under 2 characters returns no rows and runs no query"
+
+# ===================================================================================================
+#  PART G - the real Confirm-YesNo -DefaultNo (test k) and the picker-return AST guards (test j)
+# ===================================================================================================
+Write-Host ""
+Write-Host "PART G (v3.4.15): Confirm-YesNo -DefaultNo auto-answer, and the Enable-ADUserAutocomplete AST guards"
+Remove-Item function:Confirm-YesNo -ErrorAction SilentlyContinue
+function New-ConfirmDialog([string]$Title, [string]$Message, [string]$Icon) { throw 'New-ConfirmDialog must not run under SP_TEST' }
+. ([scriptblock]::Create($confirmFn.Extent.Text))
+$env:SP_TEST = '1'
+$script:AutoConfirmAnswer = $null
+Assert ((Confirm-YesNo 'T' 'M') -eq $true) "(k) without -DefaultNo the auto-answer stays Yes"
+Assert ((Confirm-YesNo 'T' 'M' -DefaultNo) -eq $false) "(k) with -DefaultNo the auto-answer is No"
+$script:AutoConfirmAnswer = $true
+Assert ((Confirm-YesNo 'T' 'M' -DefaultNo) -eq $true) "(k) AutoConfirmAnswer overrides -DefaultNo when set"
+$script:AutoConfirmAnswer = $null
+Remove-Item env:SP_TEST -ErrorAction SilentlyContinue
+
+# (k) AST: the only -DefaultNo caller is Terminate; (j) picker-return + param-default guards on Enable-ADUserAutocomplete
+$enableFn = Fn $uiast 'Enable-ADUserAutocomplete'
+Assert ($null -ne $enableFn) "(j) Enable-ADUserAutocomplete was found"
+$termFn = Fn $s2ast 'Terminate-Disable-ADAndEmailAccounts'
+$blockUserFn = Fn $s2ast 'Block-User'
+$defaultNoCallers = @()
+foreach ($f in @(@{N='Terminate';A=$termFn}, @{N='Block-User';A=$blockUserFn}, @{N='Enable';A=$enableFn})) {
+	if ($f.A -and $f.A.Extent.Text -match '(?i)-DefaultNo') { $defaultNoCallers += $f.N }
+}
+Assert (($defaultNoCallers -contains 'Terminate') -and ($defaultNoCallers -notcontains 'Block-User')) "(k) the -DefaultNo caller is Terminate (not Block-User)"
+# every new param of Enable-ADUserAutocomplete has a default; the only `return <value>` is inside if ($PassThru)
+$enAst = $enableFn
+$params = $enAst.Body.ParamBlock
+if (-not $params) { $params = $enAst.Parameters }
+$pp = if ($enAst.Body.ParamBlock) { $enAst.Body.ParamBlock.Parameters } else { $enAst.Parameters }
+$noDefault = @($pp | Where-Object { $_.Name.VariablePath.UserPath -in @('OnPick','Finder','AlwaysOn','PassThru') -and -not $_.DefaultValue })
+# switches legitimately have no DefaultValue node; only OnPick/Finder must carry one
+$needDefault = @($pp | Where-Object { $_.Name.VariablePath.UserPath -in @('OnPick','Finder') -and -not $_.DefaultValue })
+Assert ($needDefault.Count -eq 0) "(j) the new scriptblock params (OnPick/Finder) have defaults" "missing=$(@($needDefault | ForEach-Object { $_.Name.VariablePath.UserPath }) -join ',')"
+$returns = $enableFn.FindAll({ param($a) $a -is [System.Management.Automation.Language.ReturnStatementAst] -and $a.Pipeline }, $true)
+$badReturn = @($returns | Where-Object {
+	$r = $_
+	$inPassThru = $false
+	$p = $r.Parent
+	while ($p) {
+		if ($p -is [System.Management.Automation.Language.IfStatementAst] -and ($p.Clauses[0].Item1.Extent.Text -match '(?i)\$PassThru')) { $inPassThru = $true; break }
+		$p = $p.Parent
+	}
+	-not $inPassThru
+})
+Assert ($badReturn.Count -eq 0) "(j) the only 'return <value>' in Enable-ADUserAutocomplete is inside if (`$PassThru)" "bad=$($badReturn.Count)"
 
 Write-Host ""
 if ($script:Fail) { Write-Host "TERMINATE LOOKUP TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }

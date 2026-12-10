@@ -1421,16 +1421,17 @@ function Enable-RecipientAutocomplete($TextBox, [string]$Prefer = 'Any') {
 # AD ANR (Ambiguous Name Resolution) is local + fast, so this is a plain debounced live query - no
 # background worker, index, connect or "preparing" state (unlike the tenant/EXO search). Stays plain
 # when the ActiveDirectory module isn't available (e.g. not on a domain controller).
-function New-ADUserRow([string]$Name, [string]$Sam, [string]$Upn, [bool]$Enabled) {
+function New-ADUserRow([string]$Name, [string]$Sam, [string]$Upn, [bool]$Enabled, [string]$Tag = '', [switch]$Dim) {
 	$g = New-Object System.Windows.Controls.Grid
 	$c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = New-Object System.Windows.GridLength (1, ([System.Windows.GridUnitType]::Star))
 	$c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = [System.Windows.GridLength]::Auto
 	$g.ColumnDefinitions.Add($c1); $g.ColumnDefinitions.Add($c2)
 	$sp = New-Object System.Windows.Controls.StackPanel
-	$nm = New-Object System.Windows.Controls.TextBlock; $nm.Text = $Name; $nm.Foreground = $script:StyleDict['TextBrush']; $nm.FontSize = 13; $nm.TextTrimming = 'CharacterEllipsis'
+	$nm = New-Object System.Windows.Controls.TextBlock; $nm.Text = $Name; $nm.Foreground = $script:StyleDict[$(if ($Dim) { 'TextDimBrush' } else { 'TextBrush' })]; $nm.FontSize = 13; $nm.TextTrimming = 'CharacterEllipsis'
 	$sub = if ($Upn) { "$Sam  $([char]0x00B7)  $Upn" } else { "$Sam" }
-	$em = New-Object System.Windows.Controls.TextBlock; $em.Text = $sub; $em.Foreground = $script:StyleDict['TextDimBrush']; $em.FontSize = 11; $em.TextTrimming = 'CharacterEllipsis'
-	[void]$sp.Children.Add($nm); [void]$sp.Children.Add($em)
+	[void]$sp.Children.Add($nm)
+	if ($sub) { $em = New-Object System.Windows.Controls.TextBlock; $em.Text = $sub; $em.Foreground = $script:StyleDict['TextDimBrush']; $em.FontSize = 11; $em.TextTrimming = 'CharacterEllipsis'; [void]$sp.Children.Add($em) }
+	if ($Tag) { $tg = New-Object System.Windows.Controls.TextBlock; $tg.Text = $Tag; $tg.Foreground = $script:StyleDict['TextDimBrush']; $tg.FontSize = 11; $tg.TextWrapping = 'Wrap'; [void]$sp.Children.Add($tg) }
 	[System.Windows.Controls.Grid]::SetColumn($sp, 0); [void]$g.Children.Add($sp)
 	if (-not $Enabled) {
 		$lb = New-Object System.Windows.Controls.TextBlock; $lb.Text = 'disabled'; $lb.Foreground = $script:StyleDict['WarnBrush']; $lb.FontSize = 11; $lb.VerticalAlignment = 'Center'; $lb.Margin = '12,0,2,0'
@@ -1576,10 +1577,149 @@ function Resolve-AdUserForTerminate([string]$Text) {
 	return (Done @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = $nf })
 }
 
-function Enable-ADUserAutocomplete($TextBox) {
+# v3.4.15: the Terminate "AD user" box is now a pick-from-list picker. These plain, read-only helpers do
+# the logic the picker shows; the WPF lives in Enable-ADUserAutocomplete. They never change anything.
+
+# True if $v could be a sAMAccountName (an EXACT copy of Resolve-AdUserForTerminate's nested Test-UsableSam
+# rules; kept as its own function so a bad pick can never reach the re-verify). 1-20 chars, no surrounding
+# space, no control chars, none of the illegal username characters, not a SID, not a GUID.
+function Test-AdSamUsable([string]$v) {
+	if ($v.Length -lt 1 -or $v.Length -gt 20) { return $false }
+	if ($v -ne $v.Trim()) { return $false }
+	if ($v -match '[\x00-\x1f]') { return $false }
+	if ($v -match '[ "/\\\[\]:;|=,+*?<>@]') { return $false }
+	if ($v -match '^S-1-') { return $false }
+	if ($v -match '^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$') { return $false }
+	return $true
+}
+
+# Clean a pasted "address" into the bare email, so an Outlook "Name <addr>", a trailing ";"/"," or a
+# "mailto:" still reaches the list. Order matters (see v3.4.15 spec). Any zero-width/control char left
+# INSIDE the text still fails Test-PickAddress afterwards.
+function ConvertTo-PlainAddress([string]$Text) {
+	$s = "$Text".Trim().Trim([char]0x00A0)
+	if ($s -match '^(?i)mailto:') { $s = $s.Substring(7) }
+	$lt = $s.LastIndexOf('<')
+	if ($lt -ge 0) { $gt = $s.IndexOf('>', $lt); if ($gt -gt $lt) { $s = $s.Substring($lt + 1, $gt - $lt - 1) } }
+	$s = $s.Trim()
+	if ($s.Length -ge 2 -and $s[0] -eq '"' -and $s[$s.Length - 1] -eq '"') { $s = $s.Substring(1, $s.Length - 2) }
+	$s = $s.TrimEnd(';', ',').Trim()
+	# LAST step before the allow-list: strip leading/trailing zero-width + non-breaking spaces.
+	$s = $s.Trim([char]0x200B, [char]0x200C, [char]0x200D, [char]0x2060, [char]0xFEFF, [char]0x00A0)
+	return $s
+}
+
+# True only if $Original holds exactly one "@", neither $Original nor $Addr carries a control or zero-width
+# character, and $Addr is a plain local@domain of at most 254 chars. Never builds an AD filter from raw text.
+function Test-PickAddress([string]$Addr, [string]$Original) {
+	$o = "$Original"; $a = "$Addr"
+	if (@([regex]::Matches($o, '@')).Count -ne 1) { return $false }
+	$bad = '[\x00-\x1f\x7f-\x9f​-‍⁠﻿]'
+	if ($o -match $bad) { return $false }
+	if ($a -match $bad) { return $false }
+	if ($a.Length -gt 254) { return $false }
+	if ($a -notmatch "^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+$") { return $false }
+	return $true
+}
+
+# Cached "the AD module isn't here" flag so the picker doesn't retry the import on every keystroke.
+# Terminate clears it when the dialog opens.
+$script:AdPickModuleFailed = $false
+
+# Read-only finder for the Terminate "AD user" picker. Returns @({ Name; Sam; Upn; Enabled; How; QueryText;
+# QueryAddress; IsInfo; Pickable; Reason; Tag }) - real accounts to pick, or a single info row. It ONLY calls
+# Get-ADUser (one escaped anr query for a name/username, or exact -eq filters for an email), never a wildcard,
+# -Identity, or an LDAP filter built from raw text. An AD error is an info row, never "not found", never a
+# pick. Nothing it returns or logs carries the text, address, name or Sam.
+function Find-AdUsersForTerminatePick([string]$Text) {
+	$t = "$Text".Trim()
+	$props = 'UserPrincipalName', 'mail', 'proxyAddresses', 'DisplayName', 'SamAccountName', 'Enabled'
+	$info = {
+		param([string]$msg)
+		[pscustomobject]@{ Name = ''; Sam = ''; Upn = ''; Enabled = $true; How = ''; QueryText = $t; QueryAddress = ''; IsInfo = $true; Pickable = $false; Reason = $msg; Tag = '' }
+	}
+	if ($t.Length -lt 2) { return @() }
+	if ($script:AdPickModuleFailed) { return @((& $info "Couldn't check AD: the Active Directory module isn't available.")) }
+	if (-not (Test-ADModule)) { $script:AdPickModuleFailed = $true; return @((& $info "Couldn't check AD: the Active Directory module isn't available.")) }
+
+	$mkName = { param($u) if ("$($u.DisplayName)".Trim()) { "$($u.DisplayName)" } else { "$($u.Name)" } }
+	$mkUpn = { param($u) if ("$($u.UserPrincipalName)".Trim()) { "$($u.UserPrincipalName)" } elseif ("$($u.mail)".Trim()) { "$($u.mail)" } else { '' } }
+	$noPickReason = "That account name can't be used here."
+	try {
+		if ($t -notmatch '@') {
+			# ---- name / username path: one escaped ANR query ----
+			if ($t -match '[\x00-\x1f\x7f-\x9f]') { return @((& $info 'Type a name or username')) }
+			$esc = $t -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29' -replace '/', '\2f'
+			$res = @(Get-ADUser -LDAPFilter "(anr=$esc)" -ResultSetSize 12 -Properties $props -ErrorAction Stop)
+			$rows = foreach ($u in $res) {
+				$sam = "$($u.SamAccountName)"; $pick = Test-AdSamUsable $sam
+				[pscustomobject]@{ Name = (& $mkName $u); Sam = $sam; Upn = (& $mkUpn $u); Enabled = [bool]$u.Enabled; How = 'username'; QueryText = $t; QueryAddress = ''; IsInfo = $false; Pickable = $pick; Reason = $(if (-not $pick) { $noPickReason } else { '' }); Tag = '' }
+			}
+			$ic = [System.StringComparison]::OrdinalIgnoreCase
+			$rows = @($rows | Sort-Object @{ Expression = { if ([string]::Equals("$($_.Sam)", $t, $ic)) { 0 } else { 1 } } }, Name | Select-Object -First 12)
+			if (-not $rows.Count) { return @((& $info 'No AD user found for that')) }
+			return @($rows)
+		}
+
+		# ---- email path ----
+		$addr = ConvertTo-PlainAddress $t
+		# the Original we check is $t with leading/trailing zero-width + NBSP stripped (matching the cleaner), so a
+		# paste with a zero-width at either END still reaches the list; one left INSIDE the text still fails.
+		$otrim = "$t".Trim([char]0x200B, [char]0x200C, [char]0x200D, [char]0x2060, [char]0xFEFF, [char]0x00A0)
+		if (-not (Test-PickAddress $addr $otrim)) { return @((& $info 'Paste one email address')) }
+		$exact = { param([string]$Field, [string]$Value) $esc = $Value -replace "'", "''"; @(Get-ADUser -Filter "$Field -eq '$esc'" -ResultSetSize 2 -Properties $props -ErrorAction Stop) }
+		$addrMatches = {
+			param($u)
+			$c = [System.Collections.Generic.List[string]]::new()
+			if ("$($u.UserPrincipalName)".Trim()) { [void]$c.Add("$($u.UserPrincipalName)") }
+			if ("$($u.mail)".Trim()) { [void]$c.Add("$($u.mail)") }
+			foreach ($p in @($u.proxyAddresses)) { $ps = "$p"; if ($ps -match '^(?i)smtp:') { [void]$c.Add($ps.Substring(5)) } }
+			foreach ($x in $c) { if ([string]::Equals($x, $addr, [System.StringComparison]::OrdinalIgnoreCase)) { return $true } }
+			return $false
+		}
+		$addrHits = [ordered]@{}
+		foreach ($qf in @(@{ F = 'UserPrincipalName'; V = $addr }, @{ F = 'mail'; V = $addr }, @{ F = 'proxyAddresses'; V = ('smtp:' + $addr) }, @{ F = 'proxyAddresses'; V = ('SMTP:' + $addr) })) {
+			if (-not (Test-PickAddress $addr $otrim)) { break }   # re-check before EACH exact query
+			foreach ($u in (& $exact $qf.F $qf.V)) { $addrHits["$($u.SamAccountName)"] = $u }
+		}
+		$nameHits = [ordered]@{}
+		$namePart = $addr.Substring(0, $addr.IndexOf('@'))
+		if ((Test-AdSamUsable $namePart) -and (Test-PickAddress $addr $otrim)) {
+			foreach ($u in (& $exact 'SamAccountName' $namePart)) { $nameHits["$($u.SamAccountName)"] = $u }
+		}
+		$sams = [System.Collections.Generic.List[string]]::new()
+		foreach ($k in $addrHits.Keys) { if (-not $sams.Contains("$k")) { [void]$sams.Add("$k") } }
+		foreach ($k in $nameHits.Keys) { if (-not $sams.Contains("$k")) { [void]$sams.Add("$k") } }
+		$droppedUnverified = $false
+		$rows = [System.Collections.Generic.List[object]]::new()
+		foreach ($sam in $sams) {
+			$u = if ($addrHits.Contains($sam)) { $addrHits[$sam] } else { $nameHits[$sam] }
+			$verified = (& $addrMatches $u)
+			$inName = $nameHits.Contains($sam)
+			if ($verified) { $how = 'email'; $tag = '' }
+			elseif ($inName) { $how = 'username'; $tag = "username only - this account doesn't have that email" }
+			else { $droppedUnverified = $true; continue }
+			$s = "$($u.SamAccountName)"; $pick = Test-AdSamUsable $s
+			$rows.Add([pscustomobject]@{ Name = (& $mkName $u); Sam = $s; Upn = (& $mkUpn $u); Enabled = [bool]$u.Enabled; How = $how; QueryText = $t; QueryAddress = $addr; IsInfo = $false; Pickable = $pick; Reason = $(if (-not $pick) { $noPickReason } else { '' }); Tag = $tag })
+		}
+		$rows = @($rows | Sort-Object @{ Expression = { if ($_.How -eq 'email') { 0 } else { 1 } } }, Name | Select-Object -First 12)
+		if (-not $rows.Count) {
+			if ($droppedUnverified) { return @((& $info "Couldn't verify that email against an AD account - type the username")) }
+			return @((& $info 'No AD user found for that'))
+		}
+		return @($rows)
+	} catch {
+		return @((& $info "Couldn't check AD ($($_.Exception.GetType().Name))."))
+	}
+}
+
+function Enable-ADUserAutocomplete($TextBox, [scriptblock]$OnPick = $null, [scriptblock]$Finder = $null, [switch]$AlwaysOn, [switch]$PassThru) {
 	if (-not $TextBox) { return }
-	if ($script:Settings -and $script:Settings.recipientSearch -eq $false) { return }
-	if (-not (Get-Command Get-ADUser -ErrorAction SilentlyContinue)) { return }   # no AD module - leave the field plain
+	$picker = [bool]($OnPick -or $Finder -or $AlwaysOn -or $PassThru)
+	if (-not $AlwaysOn) {
+		if ($script:Settings -and $script:Settings.recipientSearch -eq $false) { return }
+		if (-not (Get-Command Get-ADUser -ErrorAction SilentlyContinue)) { return }   # no AD module - leave the field plain
+	}
 	Set-FieldWatermark $TextBox 'Name or username'
 	try {
 		$border = Read-XamlString @'
@@ -1623,6 +1763,24 @@ function Enable-ADUserAutocomplete($TextBox) {
 		$timer = New-Object System.Windows.Threading.DispatcherTimer
 		$timer.Interval = [TimeSpan]::FromMilliseconds(250)   # debounce a live AD query
 		$choose = {
+			if ($picker) {
+				# v3.4.15 picker: take the row from DataContext. A row from a stale query (its QueryText no
+				# longer equals the box) is NEVER picked - we close, re-run, and let the user pick again.
+				$it = $list.SelectedItem
+				if (-not $it) { return }
+				$row = $it.DataContext
+				if (-not $row -or $row.IsInfo -or -not $row.Pickable -or -not "$($row.Sam)".Trim()) { return }
+				if ("$($row.QueryText)" -ne "$($TextBox.Text)".Trim()) { $popup.IsOpen = $false; $timer.Stop(); $timer.Start(); return }   # stale row: re-query, never pick
+				$timer.Stop()
+				$state.Suppress = $true
+				$TextBox.Text = [string]$row.Sam
+				try { $TextBox.CaretIndex = $TextBox.Text.Length } catch {}
+				$state.Suppress = $false
+				$popup.IsOpen = $false
+				$TextBox.Focus()
+				if ($OnPick) { & $OnPick $row }
+				return
+			}
 			if ($list.SelectedItem) {
 				$state.Suppress = $true
 				$TextBox.Text = [string]$list.SelectedItem.Tag   # SamAccountName
@@ -1633,8 +1791,38 @@ function Enable-ADUserAutocomplete($TextBox) {
 			}
 		}.GetNewClosure()
 		$sizePopup = { try { $border.MinWidth = [Math]::Max(260, $TextBox.ActualWidth) } catch {} }.GetNewClosure()
+		# Programmatic open used by the Terminate Block button (and the live tick). $hint (optional) shows as a
+		# dimmed header row. Info rows and non-pickable rows are greyed and disabled.
+		$openList = {
+			param($rows, $hint)
+			$list.Items.Clear()
+			$arr = @($rows)
+			if ("$hint".Trim()) {
+				$hi = New-Object System.Windows.Controls.ListBoxItem
+				$hi.Content = New-ADUserRow "$hint" '' '' $true '' -Dim
+				$hi.IsEnabled = $false
+				[void]$list.Items.Add($hi)
+			}
+			foreach ($m in $arr) {
+				$it = New-Object System.Windows.Controls.ListBoxItem
+				if ($m.IsInfo) { $it.Content = New-ADUserRow "$($m.Reason)" '' '' $true '' -Dim; $it.IsEnabled = $false }
+				elseif (-not $m.Pickable) { $it.Content = New-ADUserRow "$($m.Name)" "$($m.Sam)" "$($m.Upn)" ([bool]$m.Enabled) "$($m.Reason)" -Dim; $it.IsEnabled = $false }
+				else { $it.Content = New-ADUserRow "$($m.Name)" "$($m.Sam)" "$($m.Upn)" ([bool]$m.Enabled) "$($m.Tag)" }
+				$it.Tag = $m.Sam
+				$it.DataContext = $m
+				$it.Add_MouseLeftButtonUp($choose)
+				[void]$list.Items.Add($it)
+			}
+			# preselect an exact single pickable match (never auto-pick)
+			$cur = "$($TextBox.Text)".Trim()
+			$pk = @($arr | Where-Object { $_.Pickable -and [string]::Equals("$($_.Sam)", $cur, [System.StringComparison]::OrdinalIgnoreCase) })
+			if ($pk.Count -eq 1) { for ($i = 0; $i -lt $list.Items.Count; $i++) { if ($list.Items[$i].DataContext -eq $pk[0]) { $list.SelectedIndex = $i; break } } }
+			& $sizePopup
+			$popup.IsOpen = $true
+		}.GetNewClosure()
 		$renderMatches = {
 			param($matches)
+			if ($picker) { & $openList $matches ''; return }
 			$list.Items.Clear()
 			if (-not @($matches).Count) { $popup.IsOpen = $false; return }
 			foreach ($m in $matches) {
@@ -1652,6 +1840,12 @@ function Enable-ADUserAutocomplete($TextBox) {
 			$timer.Stop()
 			$t = "$($TextBox.Text)".Trim()
 			if ($t.Length -lt 2) { $popup.IsOpen = $false; return }
+			if ($picker) {
+				$rows = if ($Finder) { @(& $Finder $t) } else { @(Get-ADUserMatches $t 12) }
+				if ("$($TextBox.Text)".Trim() -ne $t) { return }   # box changed during the finder - drop
+				& $renderMatches $rows
+				return
+			}
 			& $renderMatches (@(Get-ADUserMatches $t 12))
 		}.GetNewClosure()
 		$timer.Add_Tick($runQuery)
@@ -1679,6 +1873,18 @@ function Enable-ADUserAutocomplete($TextBox) {
 		$TextBox.Add_LostKeyboardFocus({
 			if ($popup.IsOpen -and -not $popup.IsKeyboardFocusWithin) { $popup.IsOpen = $false }
 		}.GetNewClosure())
+		if ($PassThru) {
+			# A small handle the caller drives. Open() defers through the Dispatcher at Input priority so the
+			# Block button's own mouse-up doesn't immediately close a StaysOpen=false popup, then focuses the box.
+			$handle = [pscustomobject]@{ Popup = $popup }
+			$handle | Add-Member -MemberType ScriptMethod -Name Open -Value {
+				param($rows, $hint)
+				try { $TextBox.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Input, [action]{ & $openList $rows $hint; try { $TextBox.Focus() } catch {} }) | Out-Null }
+				catch { & $openList $rows $hint }
+			}.GetNewClosure()
+			$handle | Add-Member -MemberType ScriptMethod -Name Close -Value { $popup.IsOpen = $false }.GetNewClosure()
+			return $handle
+		}
 	} catch { }
 }
 
@@ -1993,18 +2199,25 @@ function New-ConfirmDialog([string]$Title, [string]$Message, [string]$Icon = '&#
 }
 
 # Shows a Yes/No confirmation dialog. Returns $true if the user chose Yes.
-function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '&#xF561;') {
+function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '&#xF561;', [switch]$DefaultNo) {
 	# During automated runs (self-test / screenshots) a modal ShowDialog would BLOCK
 	# the run and pop a window onto the screen that a human has to click to continue.
 	# Auto-answer instead. $script:AutoConfirmAnswer lets a test force Yes/No; default Yes.
 	if ($env:SP_TEST -or $env:SP_SHOT) {
 		if ($null -ne $script:AutoConfirmAnswer) { return [bool]$script:AutoConfirmAnswer }
+		if ($DefaultNo) { return $false }
 		return $true
 	}
 	$result = New-Object PSObject -Property @{ Yes = $false }
 	$win = New-ConfirmDialog $Title $Message $Icon
 	$win.FindName('YesBtn').Add_Click({ $result.Yes = $true; [System.Windows.Window]::GetWindow($this).Close() }.GetNewClosure())
 	$win.FindName('NoBtn').Add_Click({ [System.Windows.Window]::GetWindow($this).Close() })
+	if ($DefaultNo) {
+		# v3.4.15: make No the safe default - Enter/Space/Esc and the window X all mean No.
+		$yb = $win.FindName('YesBtn'); $nb = $win.FindName('NoBtn')
+		$yb.IsDefault = $false; $nb.IsDefault = $true; $nb.IsCancel = $true
+		$win.Add_Loaded({ try { [void]$nb.Focus() } catch {} }.GetNewClosure())
+	}
 	[void]$win.ShowDialog()
 	return $result.Yes
 }

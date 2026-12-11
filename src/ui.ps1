@@ -1614,7 +1614,7 @@ function ConvertTo-PlainAddress([string]$Text) {
 function Test-PickAddress([string]$Addr, [string]$Original) {
 	$o = "$Original"; $a = "$Addr"
 	if (@([regex]::Matches($o, '@')).Count -ne 1) { return $false }
-	$bad = '[\x00-\x1f\x7f-\x9f​-‍⁠﻿]'
+	$bad = '[\x00-\x1f\x7f-\x9f\u200B-\u200D\u2060\uFEFF]'
 	if ($o -match $bad) { return $false }
 	if ($a -match $bad) { return $false }
 	if ($a.Length -gt 254) { return $false }
@@ -1879,7 +1879,13 @@ function Enable-ADUserAutocomplete($TextBox, [scriptblock]$OnPick = $null, [scri
 			$handle = [pscustomobject]@{ Popup = $popup }
 			$handle | Add-Member -MemberType ScriptMethod -Name Open -Value {
 				param($rows, $hint)
-				try { $TextBox.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Input, [action]{ & $openList $rows $hint; try { $TextBox.Focus() } catch {} }) | Out-Null }
+				# Copy EVERY value the deferred block needs into locals, then close over THOSE. A GetNewClosure on a
+				# block that still named $rows/$hint (Open's own params) would lose them when WPF runs it later -
+				# the list would open with one blank row. $openList/$TextBox are script-scope-reachable but we pin
+				# them too so the captured closure is self-contained.
+				$ol = $openList; $tb = $TextBox; $r = $rows; $hh = $hint
+				$cb = { & $ol $r $hh; try { [void]$tb.Focus() } catch {} }.GetNewClosure()
+				try { $tb.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Input, [action]$cb) | Out-Null }
 				catch { & $openList $rows $hint }
 			}.GetNewClosure()
 			$handle | Add-Member -MemberType ScriptMethod -Name Close -Value { $popup.IsOpen = $false }.GetNewClosure()

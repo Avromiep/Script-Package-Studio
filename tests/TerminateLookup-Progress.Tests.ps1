@@ -617,6 +617,10 @@ Fire $sbSingle
 Assert (@($script:Order | Where-Object { $_ -eq 'disable-onead jsmith' }).Count -eq 1) "(a) Block disables the picked sam once"
 Assert ($script:ConfirmCalls -eq 0) "(a) a matching pick never asks the email Yes/No"
 Assert (-not (Has $script:Order 'confirm') -and -not (Has $script:Order 'open ')) "(a) no mismatch confirm, no list opened"
+# (a) no notice (popup) appears before the work starts (the disable stands in for "before/at the lock")
+$iPop = -1; for ($z = 0; $z -lt $script:Order.Count; $z++) { if ($script:Order[$z] -like 'popup*') { $iPop = $z; break } }
+$iDis = -1; for ($z = 0; $z -lt $script:Order.Count; $z++) { if ($script:Order[$z] -eq 'disable-onead jsmith') { $iDis = $z; break } }
+Assert ($iPop -eq -1 -or ($iDis -ge 0 -and $iPop -gt $iDis)) "(a) no notice pops before the disable (nothing before the lock)" "popup=$iPop disable=$iDis"
 
 # ---- (d2-pick) a username-only pick (the account lacks the pasted email) stamps EmailMismatch=true ----
 Write-Host "(d2) a username-only pick stamps EmailMismatch=true with the entered address"
@@ -792,7 +796,8 @@ Assert ($findFn.Extent.Text -notmatch '(?i)-Identity') "(e) the finder never use
 Assert (@([regex]::Matches($findFn.Extent.Text, '(?i)-LDAPFilter')).Count -eq 1 -and $findFn.Extent.Text -match '(?i)-LDAPFilter\s+"\(anr=') "(e) the only -LDAPFilter is the escaped (anr=...) name query, never raw text"
 Assert ($findFn.Extent.Text -notmatch '(?i)-Filter\s+\*') "(e) no '-Filter *' catch-all in the finder"
 Assert ($findFn.Extent.Text -match '(?i)-ResultSetSize\s+2') "(e) the finder caps exact queries at ResultSetSize 2"
-Assert ($script:PickCalls -ge 1) "(e) Test-PickAddress runs before the exact queries"
+# exactly 6: once up front + once before each of the 5 exact queries (UPN, mail, proxy smtp:, proxy SMTP:, sam-of-name-part)
+Assert ($script:PickCalls -eq 6) "(e) Test-PickAddress runs exactly 6 times (1 up front + 1 before each of the 5 exact queries)" "pickcalls=$($script:PickCalls)"
 
 # ---- (e2) the allow-list: junk pastes make one info row and 0 Get-ADUser calls ----
 Write-Host "(e2) junk email pastes -> one info row, 0 Get-ADUser calls"
@@ -903,6 +908,196 @@ $badReturn = @($returns | Where-Object {
 	-not $inPassThru
 })
 Assert ($badReturn.Count -eq 0) "(j) the only 'return <value>' in Enable-ADUserAutocomplete is inside if (`$PassThru)" "bad=$($badReturn.Count)"
+
+# ===================================================================================================
+#  PART H - the -PassThru handle's deferred Open() (T1/T2), name-path escaping (T3), stale drop (f),
+#  the real $choose (f2), one-stamp-writer AST (g), and the email-only mode pins.
+# ===================================================================================================
+Write-Host ""
+Write-Host "PART H (v3.4.15 follow-up): Block opens the list with the REAL rows (deferred Open), + f/f2/g/modes"
+
+# ---- T1: the deferred Open() keeps its rows/hint when WPF runs the action after Open has returned ----
+Write-Host "(T1) the handle's Open() defers the real rows+hint (not an empty list)"
+$ifBlock = @($enableFn.FindAll({ param($a) $a -is [System.Management.Automation.Language.IfStatementAst] -and ($a.Clauses[0].Item1.Extent.Text -match '(?i)\$PassThru') -and ($a.Extent.Text -match 'BeginInvoke') }, $true))[0]
+Assert ($null -ne $ifBlock) "(T1) found the real 'if (`$PassThru) { ... }' block"
+$ifInner = (($ifBlock.Clauses[0].Item2.Statements | ForEach-Object { $_.Extent.Text }) -join "`n") -replace '\[System\.Windows\.Threading\.DispatcherPriority\]::Input', '0'
+
+# fakes: a TextBox whose Dispatcher queues the action and a Focus that counts; an $openList that records its args
+function New-FakeTB {
+	$q = [System.Collections.Generic.List[object]]::new()
+	$disp = [pscustomobject]@{ Q = $q }; $disp | Add-Member ScriptMethod BeginInvoke { param($pri, $act) $this.Q.Add($act); return $null } -Force
+	$tb = [pscustomobject]@{ Text = ''; CaretIndex = 0; FocusCount = 0; Dispatcher = $disp }
+	$tb | Add-Member ScriptMethod Focus { $this.FocusCount++ } -Force
+	return $tb
+}
+$script:OLrows = $null; $script:OLhint = $null; $script:OLcalls = 0
+# NOTE: no .GetNewClosure() here - a closure would rebind $script: to its own module scope, so these writes
+# must hit the real script scope the asserts read. (The deferred $cb still closes over THIS block as $ol.)
+function New-OL { { param($rows, $hint) $script:OLcalls++; $script:OLrows = @($rows); $script:OLhint = "$hint" } }
+# build a handle from an Open-method body, call Open from a helper that RETURNS, then run the queued action
+function Run-DeferredOpen([string]$buildStatements) {
+	$script:OLrows = $null; $script:OLhint = $null; $script:OLcalls = 0
+	$tb = New-FakeTB; $popup = [pscustomobject]@{ IsOpen = $false }; $openList = New-OL
+	$builder = [scriptblock]::Create("param(`$TextBox, `$openList, `$popup)`n$buildStatements")
+	$handle = & $builder $tb $openList $popup
+	$err = $null
+	$caller = { param($h) $h.Open(@('r1', 'r2'), 'HINT') }   # a frame that returns before the action runs
+	try { & $caller $handle } catch { $err = "$_" }
+	$queued = $tb.Dispatcher.Q.Count
+	if ($queued -ge 1) { try { $tb.Dispatcher.Q[0].Invoke() } catch { $err = "$_" } }
+	return @{ Queued = $queued; Rows = $script:OLrows; Hint = $script:OLhint; Focus = $tb.FocusCount; Err = $err }
+}
+$rNew = Run-DeferredOpen $ifInner
+Assert ($rNew.Queued -eq 1) "(T1) exactly one action was queued (the deferred path ran, not the catch)" "queued=$($rNew.Queued) err=$($rNew.Err)"
+Assert (@($rNew.Rows).Count -eq 2 -and $rNew.Hint -eq 'HINT') "(T1) `$openList got the 2 real rows and the hint" "rows=$(@($rNew.Rows).Count) hint=$($rNew.Hint)"
+Assert ($rNew.Focus -eq 1 -and -not $rNew.Err) "(T1) Focus ran once, no error"
+
+# da9f16d's text: the [action] block is NOT a closure, so the rows are lost when the action runs later
+$da9Body = @'
+$handle = [pscustomobject]@{ Popup = $popup }
+$handle | Add-Member -MemberType ScriptMethod -Name Open -Value {
+	param($rows, $hint)
+	try { $TextBox.Dispatcher.BeginInvoke(0, [action]{ & $openList $rows $hint; try { $TextBox.Focus() } catch {} }) | Out-Null }
+	catch { & $openList $rows $hint }
+}.GetNewClosure()
+return $handle
+'@
+$rOld = Run-DeferredOpen $da9Body
+Assert (@($rOld.Rows).Count -ne 2) "(T1) FAILS on da9f16d's text: the deferred action loses the rows" "rows=$(@($rOld.Rows).Count)"
+Write-Host "    da9f16d result: queued=$($rOld.Queued) rows=$(@($rOld.Rows).Count) hint=[$($rOld.Hint)] focus=$($rOld.Focus)"
+
+# the bare form: GetNewClosure on a block that still names $openList/$rows/$hint directly - report, do not assume
+$bareBody = @'
+$handle = [pscustomobject]@{ Popup = $popup }
+$handle | Add-Member -MemberType ScriptMethod -Name Open -Value {
+	param($rows, $hint)
+	$cb = { & $openList $rows $hint; try { [void]$TextBox.Focus() } catch {} }.GetNewClosure()
+	try { $TextBox.Dispatcher.BeginInvoke(0, [action]$cb) | Out-Null }
+	catch { & $openList $rows $hint }
+}.GetNewClosure()
+return $handle
+'@
+$rBare = Run-DeferredOpen $bareBody
+Write-Host "    bare-form (GetNewClosure naming `$rows/`$hint directly) result: queued=$($rBare.Queued) rows=$(@($rBare.Rows).Count) hint=[$($rBare.Hint)] focus=$($rBare.Focus)"
+
+# ---- T2: a real WPF TextBox/Popup. Headless the Dispatcher can't be pumped reliably (no running frame / STA),
+# and the Popup visual tree isn't realized without a window, so this is a SKIP; T1 proves the deferral logic
+# headless, and the live popup is confirmed by a manual check in the app (Block with no pick -> the list shows). ----
+Write-Host "  SKIP  (T2) real-WPF Open isn't practical in the headless runner; covered by T1 + a manual app check"
+
+# ---- T3 (f2-escaping): the name path sends the escaped ANR filter, ResultSetSize 12 ----
+Write-Host "(T3) the username path escapes \ * ( ) / into the (anr=...) filter, ResultSetSize 12"
+RF
+$script:ADU['anr'] = @()   # no hits; we only inspect the filter sent
+$null = Find-AdUsersForTerminatePick 'a*)(uid=*'
+$f1 = "$($script:ADUFilters[0])"
+RF; $script:ADU['anr'] = @(); $null = Find-AdUsersForTerminatePick 'x\y/z'
+$f2 = "$($script:ADUFilters[0])"
+Assert ($f1 -eq '(anr=a\2a\29\28uid=\2a)') "(T3) 'a*)(uid=*' -> (anr=a\2a\29\28uid=\2a)" "got=$f1"
+Assert ($f2 -eq '(anr=x\5cy\2fz)') "(T3) 'x\y/z' -> (anr=x\5cy\2fz)" "got=$f2"
+Assert ($findFn.Extent.Text -match '(?i)-ResultSetSize\s+12') "(T3) the name query uses -ResultSetSize 12"
+
+# ---- (f) stale search: the box text changes while the finder runs -> Show-AdPickList opens nothing ----
+Write-Host "(f) a stale search (box changed during the finder) opens no list, sets no stamp, changes no label"
+Remove-Item function:Find-AdUsersForTerminatePick -ErrorAction SilentlyContinue
+ResetH; Set-SingleControls -ad $true -email $false -adText 'jo'
+function Find-AdUsersForTerminatePick([string]$Text) { $script:FindCalls++; $script:adUserInput.Text = 'joh'; return @(@{ Name = 'X'; Sam = 'x'; IsInfo = $false; Pickable = $true; How = 'username'; QueryText = 'jo'; QueryAddress = ''; Tag = ''; Enabled = $true }) }
+Show-AdPickList 'jo'
+Assert ($script:OpenCalls -eq 0) "(f) a stale search opens no list"
+Assert ($null -eq $script:adCtx.Stamp) "(f) a stale search sets no stamp"
+Assert (-not (Has $script:Order 'label')) "(f) a stale search changes no label"
+
+# ---- (f2) the REAL $choose: a stale row never picks, a current row picks once, info/non-pickable pick nothing ----
+Write-Host "(f2) the real `$choose: stale row re-queries (0 OnPick); current row picks once; info/non-pickable pick nothing"
+$chooseAsg = $enableFn.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$choose' }, $true)
+Assert ($null -ne $chooseAsg) "(f2) found the real `$choose assignment"
+function Make-Choose($row, [string]$boxText) {
+	$script:OnPickCount = 0; $script:TimerStops = 0; $script:TimerStarts = 0
+	$list = [pscustomobject]@{ SelectedItem = [pscustomobject]@{ DataContext = $row } }
+	$popup = [pscustomobject]@{ IsOpen = $true }
+	$timer = [pscustomobject]@{}; $timer | Add-Member ScriptMethod Stop { $script:TimerStops++ } -Force; $timer | Add-Member ScriptMethod Start { $script:TimerStarts++ } -Force
+	$TextBox = [pscustomobject]@{ Text = $boxText; CaretIndex = 0 }; $TextBox | Add-Member ScriptMethod Focus { } -Force
+	$state = [pscustomobject]@{ Suppress = $false }
+	$picker = $true
+	$OnPick = { param($r) $script:OnPickCount++; $script:PickedRow = $r }
+	$runQuery = { }
+	$mk = [scriptblock]::Create(($chooseAsg.Extent.Text) + "`n`$choose")
+	return (. $mk)   # dot-source so GetNewClosure captures THESE fakes (same-scope, like the real function)
+}
+# a stale row (QueryText 'jo' != box 'joh')
+$c = Make-Choose @{ QueryText = 'jo'; Sam = 'bob'; IsInfo = $false; Pickable = $true } 'joh'; & $c
+Assert ($script:OnPickCount -eq 0 -and $script:TimerStarts -ge 1) "(f2) a stale row makes no OnPick and restarts the timer"
+# a current row
+$c = Make-Choose @{ QueryText = 'bob'; Sam = 'bob'; IsInfo = $false; Pickable = $true } 'bob'; & $c
+Assert ($script:OnPickCount -eq 1 -and $script:TimerStops -ge 1 -and $script:PickedRow.Sam -eq 'bob') "(f2) a current row calls OnPick once and stops the timer"
+# an info row / a non-pickable row
+$c = Make-Choose @{ QueryText = 'bob'; Sam = ''; IsInfo = $true; Pickable = $false } 'bob'; & $c
+Assert ($script:OnPickCount -eq 0) "(f2) an info row picks nothing"
+$c = Make-Choose @{ QueryText = 'bob'; Sam = 'has space'; IsInfo = $false; Pickable = $false } 'bob'; & $c
+Assert ($script:OnPickCount -eq 0) "(f2) a non-pickable row picks nothing"
+
+# ---- (g) exactly one non-null stamp writer, inside OnAdUserPicked; no paste/lostfocus/tick/Invoke-AdLookup wiring ----
+Write-Host "(g) Terminate has one non-null `$adCtx.Stamp writer (OnAdUserPicked); no paste-timer/lostfocus lookup"
+$stampAsg = @($termFn.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($a.Left.Extent.Text -match '\$adCtx\.Stamp') }, $true))
+$nonNull = @($stampAsg | Where-Object { $_.Right.Extent.Text.Trim() -ne '$null' })
+Assert ($nonNull.Count -eq 1) "(g) exactly one non-null `$adCtx.Stamp assignment" "count=$($nonNull.Count)"
+$inPicked = $false; $pp = $nonNull[0].Parent
+while ($pp) { if ($pp -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $pp.Name -eq 'OnAdUserPicked') { $inPicked = $true; break }; $pp = $pp.Parent }
+Assert $inPicked "(g) the one non-null stamp writer is inside OnAdUserPicked"
+$tt = $termFn.Extent.Text
+Assert ($tt -notmatch '(?i)Invoke-AdLookup') "(g) no Invoke-AdLookup in Terminate"
+Assert ($tt -notmatch '(?i)AddPastingHandler' -and $tt -notmatch '(?i)Add_Tick') "(g) no paste-timer wiring in Terminate"
+Assert ($tt -notmatch '(?i)Add_LostKeyboardFocus') "(g) no LostKeyboardFocus lookup wiring in Terminate"
+
+# ---- modes: email-only needs no pick / no list / no Yes/No; AD-only bulk needs no pick either ----
+Write-Host "(modes) email-only (single + bulk) runs the mailbox with no picker; AD-only bulk uses no picker"
+Remove-Item function:Find-AdUsersForTerminatePick -ErrorAction SilentlyContinue
+function Find-AdUsersForTerminatePick([string]$Text) { $script:FindCalls++; $script:Order.Add("find $("$Text".Trim())"); return @($script:FindRows) }
+function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '', [switch]$DefaultNo) { $script:ConfirmCalls++; $script:Order.Add("confirm $Title"); return $script:ConfirmAnswer }
+# single, AD unticked, email ticked, AD box empty, no pick
+ResetH; Set-SingleControls -ad $false -email $true -adText ''
+Fire $sbSingle
+Assert ((@($script:Order | Where-Object { $_ -eq 'disable-oneemail bob@contoso.com' }).Count -eq 1)) "(modes) email-only disables the mailbox once"
+Assert ($script:FindCalls -eq 0 -and $script:OpenCalls -eq 0 -and $script:ConfirmCalls -eq 0) "(modes) email-only: 0 finder, 0 list opens, 0 Confirm-YesNo"
+# single, email-only, but a leftover mismatch stamp + a pasted email in the box: still no list / no Yes/No
+ResetH; Set-SingleControls -ad $false -email $true -adText 'jsmith@contoso.com' -stamp @{ Text = 'x'; Sam = 'x'; Name = 'X'; EmailMismatch = $true; EnteredEmail = 'jsmith@contoso.com' }
+Fire $sbSingle
+Assert ((@($script:Order | Where-Object { $_ -eq 'disable-oneemail bob@contoso.com' }).Count -eq 1) -and $script:FindCalls -eq 0 -and $script:OpenCalls -eq 0 -and $script:ConfirmCalls -eq 0) "(modes) email-only ignores a leftover AD stamp (no list, no Yes/No)"
+
+# bulk pins: build a small CSV and run $sbBulk under each tick combination
+function Run-BulkMode([bool]$ad, [bool]$email) {
+	$start = Get-Location
+	$tmp = Join-Path ([IO.Path]::GetTempPath()) ('sps-modes-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+	New-Item -ItemType Directory -Path (Join-Path $tmp 'Templates') -Force | Out-Null
+	New-Item -ItemType Directory -Path (Join-Path $tmp 'Logs') -Force | Out-Null
+	@"
+Username,Email
+alice,alice@contoso.com
+bob,
+,carol@contoso.com
+"@ | Out-File (Join-Path $tmp 'Templates\Terminate-Disable-ADAndEmailAccounts.csv') -Encoding UTF8
+	Set-Location $tmp
+	try {
+		ResetH
+		$script:ResolveMap = @{ 'alice' = @{ State = 'Found'; Sam = 'alice'; Message = 'Found' }; 'bob' = @{ State = 'Found'; Sam = 'bob'; Message = 'Found' } }
+		$script:emailInput = [pscustomobject]@{ Text = '' }
+		$script:blockEmailCheck = [pscustomobject]@{ IsChecked = $email }
+		$script:blockAdCheck = [pscustomobject]@{ IsChecked = $ad }
+		$script:addMembersCheck = [pscustomobject]@{ IsChecked = $false }
+		$script:addAutoReplyCheck = [pscustomobject]@{ IsChecked = $false }
+		$script:form = $script:TermWin
+		$script:adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null }
+		$script:LockedWindow = $null
+		Fire $sbBulk
+	}
+	finally { Set-Location $start; Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Run-BulkMode -ad $false -email $true
+Assert ((Has $script:Order 'disable-oneemail alice@contoso.com') -and (Has $script:Order 'disable-oneemail carol@contoso.com')) "(modes) email-only bulk disables each row's mailbox"
+Assert (-not (Has $script:Order 'resolve') -and -not (Has $script:Order 'disable-onead') -and $script:OpenCalls -eq 0 -and $script:ConfirmCalls -eq 0) "(modes) email-only bulk: 0 Resolve, 0 Disable-OneAd, 0 list, 0 Yes/No"
+Run-BulkMode -ad $true -email $false
+Assert ((Has $script:Order 'disable-onead alice') -and -not (Has $script:Order 'disable-oneemail')) "(modes) AD-only bulk disables AD, runs no mailbox"
+Assert ($script:OpenCalls -eq 0 -and $script:ConfirmCalls -eq 0) "(modes) AD-only bulk uses no picker and no Yes/No"
 
 Write-Host ""
 if ($script:Fail) { Write-Host "TERMINATE LOOKUP TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }

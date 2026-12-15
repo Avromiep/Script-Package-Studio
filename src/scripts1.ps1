@@ -602,22 +602,37 @@ function Get-EmailsFromText([string]$Text) {
 
 # Tenant's accepted domains (lowercased HashSet), or $null if the lookup fails (then we skip
 # the whole external check and just let the normal cmdlets run + surface their own errors).
+# Each domain is stored lowercased (invariant), and the set is returned as ONE object with no
+# unroll (",$set") - a bare "return $set" unrolls to an Object[] (or a bare string for a single
+# domain), which turned the membership test below into a case-sensitive array/substring test.
 function Get-AcceptedDomainList {
 	try {
 		$set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-		foreach ($d in (Get-AcceptedDomain -ErrorAction Stop)) { [void]$set.Add(("$($d.DomainName)").Trim()) }
+		foreach ($d in (Get-AcceptedDomain -ErrorAction Stop)) {
+			$dn = ("$($d.DomainName)").Trim().TrimEnd('.').ToLowerInvariant()
+			if ($dn) { [void]$set.Add($dn) }
+		}
 		if ($set.Count -eq 0) { return $null }
-		return $set
+		return ,$set
 	} catch { return $null }
 }
 
-# Is $Email outside every accepted domain? $Accepted is the HashSet from Get-AcceptedDomainList.
+# Is $Email outside every accepted domain? Compares the domain part case-insensitively against the
+# accepted set. $Accepted is normally the HashSet from Get-AcceptedDomainList; if it ever arrives as
+# an array or a bare string, wrap it in an OrdinalIgnoreCase HashSet first so the answer never depends
+# on its shape. Never a substring test. No "@", an empty domain, or an empty set -> not external.
 function Test-IsExternalAddress([string]$Email, $Accepted) {
 	if (-not $Accepted) { return $false }
 	$at = $Email.LastIndexOf('@')
 	if ($at -lt 0) { return $false }
-	$dom = $Email.Substring($at + 1).Trim()
-	return (-not $Accepted.Contains($dom))
+	$dom = $Email.Substring($at + 1).Trim().TrimEnd('.').ToLowerInvariant()
+	if ($dom -eq '') { return $false }
+	$set = $Accepted -as [System.Collections.Generic.HashSet[string]]
+	if (-not $set) {
+		$set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+		foreach ($d in @($Accepted)) { if ($null -ne $d) { $dd = ("$d").Trim().TrimEnd('.').ToLowerInvariant(); if ($dd) { [void]$set.Add($dd) } } }
+	}
+	return (-not $set.Contains($dom))
 }
 
 # Ensure a mail contact exists for an external address; returns the identity to use as a DL
@@ -1006,6 +1021,7 @@ $rightsBlock
 					$shown = if ($ext.Count -gt 15) { (@($ext | Select-Object -First 15) -join "`n  ") + "`n  ...and $($ext.Count - 15) more" } else { $ext -join "`n  " }
 					$msg = "$($ext.Count) address$plural aren't in your tenant's domains:`n`n  $shown`n`nBring them in so they can be added? Distribution lists get a mail contact; Teams / Microsoft 365 groups get a guest invite; shared mailboxes can't take external addresses, so those are skipped.`n`nYes = bring them in & add.  No = skip the external ones."
 					if (Confirm-YesNo 'External addresses found' $msg '&#xEA88;') { $externalMode = 'bring-in' }
+					else { try { Write-Host ("External addresses: {0} will be skipped (you chose No)." -f $ext.Count) } catch {} }
 				}
 			}
 		# Cache external-address resolution per click, so the same person isn't re-looked-up / re-invited

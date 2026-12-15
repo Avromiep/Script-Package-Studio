@@ -128,7 +128,7 @@ function Run-Paste([string]$People, [string]$Targets, [string]$Action, [string]$
 	Reset-Throughput; $script:LockDepth = 0; $script:NestedLock = $false
 	# capture the handler's own "timing:" and "Failed:" Write-Host lines (function-scoped, so the test's
 	# own PASS/FAIL printing is untouched once this returns).
-	function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $line = ($a -join ' '); if ($line -like 'timing:*' -or $line -like 'Failed:*') { $script:Log.Add($line) } }
+	function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $line = ($a -join ' '); if ($line -like 'timing:*' -or $line -like 'Failed:*' -or $line -like 'External addresses:*' -or $line -like '*: external,*') { $script:Log.Add($line) } }
 	try { Show-PasteMembersDialog -Action $Action -TargetKind $Kind } catch { $script:Log.Add("threw $($_.Exception.Message)") }
 	return $script:Log
 }
@@ -368,7 +368,7 @@ try {
 	$script:UI.StatusText.Text = ''; $script:UI.StatusDetail.Text = ''; $script:UI.TargetPanel.Visibility = 'Hidden'; $script:UI.TargetProgress.Value = 0; $script:UI.TargetDetail.Text = ''
 	$script:UI.TargetLabel = $throwLabel2   # swap AFTER the reset so the reset doesn't hit the throwing setter
 	Reset-Throughput; $script:LockDepth = 0; $script:NestedLock = $false
-	function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $line = ($a -join ' '); if ($line -like 'timing:*' -or $line -like 'Failed:*') { $script:Log.Add($line) } }
+	function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $line = ($a -join ' '); if ($line -like 'timing:*' -or $line -like 'Failed:*' -or $line -like 'External addresses:*' -or $line -like '*: external,*') { $script:Log.Add($line) } }
 	try { Show-PasteMembersDialog -Action 'add' -TargetKind 'Mailbox' } catch { $script:Log.Add("threw $($_.Exception.Message)") }
 	Remove-Item function:Write-Host -ErrorAction SilentlyContinue
 	$script:UI.TargetLabel = $savedLabel
@@ -458,12 +458,9 @@ try {
 	Write-Host "F4 three spellings of one person = one sequence per target"
 	$dupPeople = "Jane@Contoso.com`njane@contoso.com`nJANE@contoso.com    (Full Access + Send As)"
 	function CountStart($log, [string]$cmd) { @($log | Where-Object { $_ -like "start $cmd *" }).Count }
-	# The 3 spellings de-dupe (OrdinalIgnoreCase) to the first-seen 'Jane@Contoso.com'. On ADD the handler's
-	# external-domain check must see that as internal, so make the accepted domain match its (first-seen)
-	# casing - the aim here is the DE-DUPE count, not the external path. (A separate, pre-existing case
-	# quirk in Get-AcceptedDomainList's HashSet is out of scope for this fix - L16.)
-	$savedAD = ${function:Get-AcceptedDomain}
-	function Get-AcceptedDomain { param($ErrorAction) [pscustomobject]@{ DomainName = 'Contoso.com' } }
+	# The 3 spellings de-dupe (OrdinalIgnoreCase) to the first-seen 'Jane@Contoso.com'. It runs against the
+	# normal mock domain 'contoso.com': the accepted-domain compare is now case-insensitive, so the mixed-case
+	# address is internal and ADD no longer trips the "External addresses found" popup (see AcceptedDomain tests).
 	# shared mailbox (add + remove) -> 2 steps, each run once
 	$tM = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
 	$log = Run-Paste $dupPeople 'shared@contoso.com' 'add' 'Mailbox' $tM
@@ -482,7 +479,34 @@ try {
 	Assert ((CountStart $log 'Add-UnifiedGroupLinks') -eq 1) "F4 Microsoft 365 group add: one member add (deduped)"
 	$log = Run-Paste $dupPeople 'grp@contoso.com' 'remove' 'UnifiedGroup' $tG
 	Assert ((CountStart $log 'Remove-UnifiedGroupLinks') -eq 1) "F4 Microsoft 365 group remove: one member remove (deduped)"
-	${function:Get-AcceptedDomain} = $savedAD
+
+	# ================= (g) a mixed-case INTERNAL address adds normally, no "External addresses found" popup =======
+	Write-Host "(g) mixed-case internal address: no external popup, added"
+	$gP = 'Jane@Contoso.com'
+	$gTM = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$log = Run-Paste $gP 'shared@contoso.com' 'add' 'Mailbox' $gTM
+	Assert ((IdxFirst $log 'confirm External addresses found') -lt 0) "(g) mailbox: no External-addresses popup for a mixed-case internal address"
+	Assert ((CountStart $log 'Add-MailboxPermission') -eq 1 -and (CountStart $log 'Add-RecipientPermission') -eq 1) "(g) mailbox: the internal address is added normally"
+	$gTD = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste $gP 'dl@contoso.com' 'add' 'DistributionList' $gTD
+	Assert ((IdxFirst $log 'confirm External addresses found') -lt 0 -and (CountStart $log 'Add-DistributionGroupMember') -eq 1) "(g) distribution list: no popup, added normally"
+	$gTG = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'grp@contoso.com'=@{Details='GroupMailbox';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste $gP 'grp@contoso.com' 'add' 'UnifiedGroup' $gTG
+	Assert ((IdxFirst $log 'confirm External addresses found') -lt 0 -and (CountStart $log 'Add-UnifiedGroupLinks') -eq 1) "(g) Microsoft 365 group: no popup, added normally"
+
+	# ================= (i) a genuinely external address still pops, No skips it, one counts-only line ===========
+	Write-Host "(i) genuinely external address: popup, No skips, counts-only line, skip list still names it"
+	$sentinel = 'sentinel9@notatenant.invalid'
+	$iTypes = @{ 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }   # the sentinel person is left unresolved (external)
+	$log = Run-Paste $sentinel 'shared@contoso.com' 'add' 'Mailbox' $iTypes $false   # $Confirm=$false => answers No
+	Assert ((IdxFirst $log 'confirm External addresses found') -ge 0) "(i) the External-addresses popup still shows for a real external address"
+	$extLines = @($log | Where-Object { $_ -like 'External addresses:*' })
+	Assert ($extLines.Count -eq 1) "(i) exactly one counts-only line is written" "count=$($extLines.Count)"
+	Assert ($extLines[0] -eq 'External addresses: 1 will be skipped (you chose No).') "(i) the counts-only line reads as expected" "line=$($extLines[0])"
+	Assert ($extLines[0] -notmatch 'sentinel9' -and $extLines[0] -notmatch 'notatenant') "(i) the counts-only line carries no address"
+	Assert ((CountStart $log 'Add-MailboxPermission') -eq 0 -and (CountStart $log 'Add-RecipientPermission') -eq 0) "(i) the external address is NOT granted"
+	Assert (@($log | Where-Object { $_ -like "*$sentinel*: external,*" }).Count -ge 1) "(i) the per-person skip line still names the address (unchanged)"
+	Assert ((IdxFirst $log 'popup Add complete') -ge 0) "(i) the Add-complete summary still shows"
 }
 finally {
 	Set-Location $start

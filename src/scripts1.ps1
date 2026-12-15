@@ -1032,11 +1032,15 @@ $rightsBlock
 		# spent reading a Yes/No dialog. (A function: a bare $script: write wouldn't stick in a closure.)
 		Reset-Throughput
 		$pi = 0; $ptot = [Math]::Max(1, $members.Count * $targets.Count)
+		# Log-only counters (CLAUDE.md: the transcript carries counts, never addresses/targets). They never
+		# affect any decision - only the plain-words console/transcript lines below.
+		$nt = $targets.Count; $ti = 0
 		foreach ($target in $targets) {
+			$ti++
 			$cat = $targetInfo[$target].Cat
 			$typeName = $targetInfo[$target].Name
 			if (-not $cat -or $cat -eq 'Other') {
-				Write-Host "Skipping '$target' - couldn't determine its type (not a mailbox / list / group)." -ForegroundColor Yellow
+				Write-Host "Skipping target $ti of $nt - couldn't determine its type (not a mailbox / list / group)." -ForegroundColor Yellow
 				$lines.Add("$target - skipped (not a mailbox, list, or group)")
 				$counts.targetsSkipped++
 				$pi += $members.Count; Set-LoopProgress $pi $ptot 12 95   # keep the bar accurate past a skipped target
@@ -1132,21 +1136,24 @@ $rightsBlock
 					if ($failN) {
 						$word = if ($isRemove) { 'removed' } else { 'granted' }
 						$why = if ($grant.Count) { "$($grant -join ' and ') was $word, but $failN failed: $failE" } else { "$failN failed: $failE" }
-						Write-Host "Failed: $m on '$target': $why" -ForegroundColor Red
+						# Transcript: step NAMES only, no exception text (it can carry the address). The full
+						# reason ($why, with $failE) stays on screen in $failM.
+						$stepWords = if ($grant.Count) { "$($grant -join ' and ') was $word, but $failN failed." } else { "$failN failed." }
+						Write-Host "Failed: person $pi of $ptot on target $ti of $nt ($typeName): $stepWords" -ForegroundColor Red
 						$counts.failed++; $anyFailed = $true; $failM.Add("$m - $why")
 					} elseif ($grant.Count) {
-						Write-Host "$m $(if ($isRemove) { 'removed from' } else { 'added to' }) the $typeName `"$target`""
+						Write-Host "person $pi of $ptot $(if ($isRemove) { 'removed from' } else { 'added to' }) target $ti of $nt ($typeName)"
 						$counts.done++; $addedM.Add($m)
 					} else {
-						Write-Host "${m}: nothing to do on '$target'." -ForegroundColor Yellow
+						Write-Host "person $pi of ${ptot}: nothing to do on target $ti of $nt ($typeName)." -ForegroundColor Yellow
 						$counts.noop++; $noopM.Add($m)
 					}
 				} catch {
 					$msg = "$($_.Exception.Message)".Trim()
-					if ($msg -eq 'SP_SKIP') { Write-Host "${m}: external, skipped on '$target'." -ForegroundColor Yellow; $skipM.Add("$m (external - skipped)"); $counts.skipped++ }
-						elseif ($msg -eq 'SP_SKIP_MB') { Write-Host "${m}: external, can't get mailbox access on '$target'." -ForegroundColor Yellow; $skipM.Add("$m (external - no mailbox access)"); $counts.skipped++ }
-						elseif (Test-HarmlessMemberError $msg $harmAction) { Write-Host "${m}: nothing to do on '$target'." -ForegroundColor Yellow; $counts.noop++; $noopM.Add($m) }
-					else { Write-Host "Failed: $m on '$target': $msg" -ForegroundColor Red; $counts.failed++; $anyFailed = $true; $failM.Add($m) }
+					if ($msg -eq 'SP_SKIP') { Write-Host "person $pi of ${ptot}: external, skipped on target $ti of $nt ($typeName)." -ForegroundColor Yellow; $skipM.Add("$m (external - skipped)"); $counts.skipped++ }
+						elseif ($msg -eq 'SP_SKIP_MB') { Write-Host "person $pi of ${ptot}: external, can't get mailbox access on target $ti of $nt ($typeName)." -ForegroundColor Yellow; $skipM.Add("$m (external - no mailbox access)"); $counts.skipped++ }
+						elseif (Test-HarmlessMemberError $msg $harmAction) { Write-Host "person $pi of ${ptot}: nothing to do on target $ti of $nt ($typeName)." -ForegroundColor Yellow; $counts.noop++; $noopM.Add($m) }
+					else { Write-Host "Failed: person $pi of $ptot on target $ti of $nt ($typeName): the step failed." -ForegroundColor Red; $counts.failed++; $anyFailed = $true; $failM.Add($m) }
 				} finally {
 					try { Write-Host ("timing: pair $pi of $ptot | " + ((@($pairParts) + "screen $pairScreen ms") -join ' | ')) } catch {}
 				}
@@ -1164,7 +1171,9 @@ $rightsBlock
 				if ($failM.Count)  { $detail += "  failed ($($failM.Count)): $($failM -join ', ')" }
 			$lineText = if ($detail.Count) { "$target ($typeName):`n" + ($detail -join "`n") } else { "$target ($typeName): nothing to do" }
 			$lines.Add($lineText)
-			Write-Host $lineText -ForegroundColor Cyan
+			# Transcript: one counts line per target (no address, no target name). The named per-target
+			# detail ($lineText, with addresses) stays on screen in $lines / the result popup.
+			Write-Host "target $ti of $nt ($typeName): $doneWord $($addedM.Count), $noopWord $($noopM.Count), skipped $($skipM.Count), failed $($failM.Count)" -ForegroundColor Cyan
 		}
 		$result.Counts = $counts; $result.Lines = $lines; $result.AnyFailed = $anyFailed; $result.TargetCount = $targets.Count
 		Set-LoopProgress $ptot $ptot 12 95

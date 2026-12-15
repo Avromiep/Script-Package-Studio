@@ -89,7 +89,7 @@ function Update-UiNow([bool]$Throttle = $false) {
 	# B2: whenever the per-target panel is visible, record its label + bar value right after the pump.
 	if ("$($script:UI.TargetPanel.Visibility)" -eq 'Visible') { $script:Log.Add("tp $($script:UI.TargetLabel.Text)|$([int]$script:UI.TargetProgress.Value)") }
 }
-function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:Log.Add("popup $Title") }
+function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:LastPopupBody = "$Message"; $script:Log.Add("popup $Title") }
 function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '') { $script:Log.Add("confirm $Title"); return $script:ConfirmAnswer }
 function Lock-ScriptWindow($Window) { if ($script:LockDepth -gt 0) { $script:NestedLock = $true }; $script:LockDepth++; $script:Log.Add('lock') }
 function Unlock-ScriptWindow { if ($script:LockDepth -gt 0) { $script:LockDepth-- }; $script:Log.Add('unlock') }
@@ -253,8 +253,8 @@ try {
 	$script:FailCmd = ''; $script:FailMsg = ''
 	Assert ((IdxFirst $log 'start Remove-MailboxPermission m@contoso.com ') -ge 0 -and (IdxFirst $log 'start Remove-RecipientPermission m@contoso.com ') -ge 0) "(b) both remove steps were attempted"
 	Assert ((IdxFirst $log 'pump Done: 1 failed|') -ge 0) "(b) the pair is counted failed, never removed"
-	Assert ((IdxFirst $log "Failed: *Full Access was removed, but Send As failed:*") -ge 0) "(b) the failed line says Full Access was removed"
-	Assert ((IdxFirst $log "Failed: *on fire*") -ge 0 -and ($log | Where-Object { $_ -like 'timing:*' -and $_ -match '@' }).Count -eq 0) "(b) timing lines never carry an address"
+	Assert ((IdxFirst $log "Failed: *Full Access was removed, but Send As failed.*") -ge 0) "(b) the failed line keeps the step words (Full Access was removed, Send As failed)"
+	Assert (($log | Where-Object { $_ -like '*on fire*' }).Count -eq 0 -and ($log | Where-Object { ($_ -like 'timing:*' -or $_ -like 'Failed:*') -and $_ -match '@' }).Count -eq 0) "(b) the exception text and any address stay out of the transcript"
 
 	# ========== (c) Paste add: 'couldn't be found' on Send As is a FAILURE, not 'already there' ==========
 	Write-Host "(c) Paste add: Add-RecipientPermission 'couldn't be found' => failed, not noop"
@@ -263,7 +263,7 @@ try {
 	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'add' 'Mailbox' $types
 	$script:FailCmd = ''; $script:FailMsg = ''
 	Assert ((IdxFirst $log 'pump Done: 1 failed|') -ge 0) "(c) 'couldn't be found' on an add is a failure (not 'already there')"
-	Assert ((IdxFirst $log "Failed: *Full Access was granted, but Send As failed:*") -ge 0) "(c) the failed line says Full Access was granted"
+	Assert ((IdxFirst $log "Failed: *Full Access was granted, but Send As failed.*") -ge 0 -and ($log | Where-Object { $_ -like "Failed:*" -and $_ -like "*couldn't be found*" }).Count -eq 0) "(c) the failed line keeps the step words but not the exception text"
 
 	# ========== (i) Add All tenant gate: refuse before any lock / lookup / grant ==========
 	Write-Host "(i) Add All tenant gate: a tenant switch or signed-out state refuses before anything runs"
@@ -505,8 +505,117 @@ try {
 	Assert ($extLines[0] -eq 'External addresses: 1 will be skipped (you chose No).') "(i) the counts-only line reads as expected" "line=$($extLines[0])"
 	Assert ($extLines[0] -notmatch 'sentinel9' -and $extLines[0] -notmatch 'notatenant') "(i) the counts-only line carries no address"
 	Assert ((CountStart $log 'Add-MailboxPermission') -eq 0 -and (CountStart $log 'Add-RecipientPermission') -eq 0) "(i) the external address is NOT granted"
-	Assert (@($log | Where-Object { $_ -like "*$sentinel*: external,*" }).Count -ge 1) "(i) the per-person skip line still names the address (unchanged)"
+	Assert (@($log | Where-Object { $_ -like "person * external, can't get mailbox access on target *" }).Count -ge 1) "(i) the per-person external mailbox-skip line is present as counts only"
+	# Only the handler's own host-stream writes are the transcript (timing / Failed / External / per-person
+	# counts lines). The 'pump'/'getrecipient' entries are the on-screen status + lookup mocks, which keep the
+	# address on screen by design. None of the transcript lines may name the address.
+	$iHost = @($log | Where-Object { $_ -like 'timing:*' -or $_ -like 'Failed:*' -or $_ -like 'External addresses:*' -or $_ -like 'person * external,*' })
+	Assert (@($iHost | Where-Object { $_ -like "*$sentinel*" }).Count -eq 0) "(i) no host-stream line names the external address" ("leak=" + ((@($iHost | Where-Object { $_ -like "*$sentinel*" })) -join ' // '))
 	Assert ((IdxFirst $log 'popup Add complete') -ge 0) "(i) the Add-complete summary still shows"
+
+	# ================= C2: no address/person/target/exception ever reaches the host stream (transcript) =========
+	# Capture EVERY host-stream write (all five Write-* plus *>&1) while the REAL handler runs with sentinel
+	# names, across all six variants. The on-screen result popup keeps the addresses; the transcript carries
+	# only counts, type words and step names.
+	Write-Host "C2 sentinel sweep: counts/labels to the transcript, addresses only on screen"
+	$SP = 'zq9.person@contoso.com'          # internal sentinel person (so add/remove actually runs)
+	$STt = 'zq9-target@contoso.com'          # sentinel target
+	function Run-PasteFull([string]$People, [string]$Targets, [string]$Action, [string]$Kind, [hashtable]$Types, [bool]$Confirm = $false, [string]$FailCmd = '', [string]$FailMsg = '') {
+		$script:people = $People; $script:targets = $Targets; $script:isRemove = ($Action -eq 'remove'); $script:kind = $Kind
+		$script:MockTypes = $Types; $script:ConfirmAnswer = $Confirm; $script:SignedIn = $true; $script:TenantBusy = $false
+		$script:FailCmd = $FailCmd; $script:FailMsg = $FailMsg
+		$script:Log = [System.Collections.Generic.List[string]]::new()
+		$script:AllHost = [System.Collections.Generic.List[string]]::new()
+		$script:LastPopupBody = ''
+		$progressBar1.Value = 0; $script:UI.StatusText.Text = ''; $script:UI.StatusDetail.Text = ''
+		$script:UI.TargetPanel.Visibility = 'Hidden'; $script:UI.TargetProgress.Value = 0; $script:UI.TargetLabel.Text = ''; $script:UI.TargetDetail.Text = ''
+		Reset-Throughput; $script:LockDepth = 0; $script:NestedLock = $false
+		function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $script:AllHost.Add(($a -join ' ')) }
+		function Write-Output { param([Parameter(ValueFromRemainingArguments = $true)]$a) $script:AllHost.Add(($a -join ' ')) }
+		function Write-Warning { param([Parameter(ValueFromRemainingArguments = $true)]$a) $script:AllHost.Add(($a -join ' ')) }
+		function Write-Verbose { param([Parameter(ValueFromRemainingArguments = $true)]$a) $script:AllHost.Add(($a -join ' ')) }
+		function Write-Information { param([Parameter(ValueFromRemainingArguments = $true)]$a) $script:AllHost.Add(($a -join ' ')) }
+		$out = & { Show-PasteMembersDialog -Action $Action -TargetKind $Kind } *>&1
+		foreach ($o in @($out)) { $script:AllHost.Add("$o") }
+		Remove-Item function:Write-Host, function:Write-Output, function:Write-Warning, function:Write-Verbose, function:Write-Information -ErrorAction SilentlyContinue
+		$script:FailCmd = ''; $script:FailMsg = ''
+		return $script:AllHost
+	}
+	function Assert-NoLeak($hostLines, [string]$ctx) {
+		$bad = @($hostLines | Where-Object { $_ -match 'zq9' -or $_ -match 'sentinel' -or $_ -match '@' })
+		Assert ($bad.Count -eq 0) "C2 ${ctx}: no transcript line carries an address/person/target" ("leak=" + (($bad | Select-Object -First 2) -join ' // '))
+	}
+
+	# --- all six variants, plain success: counts + step lines present, nothing identifying ---
+	$variantTargets = @{ Mailbox = @{ Kind = 'Mailbox'; TType = @{ Details = 'SharedMailbox'; Type = 'UserMailbox' } }
+		DistributionList = @{ Kind = 'DistributionList'; TType = @{ Details = 'MailUniversalDistributionGroup'; Type = 'MailUniversalDistributionGroup' } }
+		UnifiedGroup = @{ Kind = 'UnifiedGroup'; TType = @{ Details = 'GroupMailbox'; Type = 'MailUniversalDistributionGroup' } } }
+	foreach ($vk in 'Mailbox', 'DistributionList', 'UnifiedGroup') {
+		foreach ($act in 'add', 'remove') {
+			$v = $variantTargets[$vk]
+			$types = @{ "$SP" = @{ Details = 'UserMailbox'; Type = 'UserMailbox' }; "$STt" = $v.TType }
+			$h = Run-PasteFull $SP $STt $act $v.Kind $types
+			Assert-NoLeak $h "$vk $act"
+			Assert (@($h | Where-Object { $_ -like 'person 1 of *' }).Count -ge 1) "C2 $vk ${act}: a 'person 1 of ...' line is present"
+			Assert (@($h | Where-Object { $_ -like 'target 1 of *' }).Count -ge 1) "C2 $vk ${act}: a 'target 1 of ...' summary line is present"
+			Assert ("$script:LastPopupBody" -like "*$SP*") "C2 $vk ${act}: the on-screen result popup still names the address"
+		}
+	}
+
+	# --- a real failure whose exception text contains the sentinel address: step words only to the transcript ---
+	$types = @{ "$SP" = @{ Details = 'UserMailbox'; Type = 'UserMailbox' }; "$STt" = @{ Details = 'SharedMailbox'; Type = 'UserMailbox' } }
+	$h = Run-PasteFull $SP $STt 'add' 'Mailbox' $types $false 'Add-RecipientPermission' "mailbox $SP is on fire"
+	Assert-NoLeak $h "failure with a sentinel exception"
+	Assert (@($h | Where-Object { $_ -like 'Failed: person 1 of *Full Access was granted, but Send As failed.*' }).Count -ge 1) "C2 failure: the Failed line keeps the step words"
+	Assert (@($h | Where-Object { $_ -like '*is on fire*' }).Count -eq 0) "C2 failure: the exception text never reaches the transcript"
+	Assert ("$script:LastPopupBody" -like "*$SP*" -and "$script:LastPopupBody" -like '*is on fire*') "C2 failure: the on-screen summary keeps the address and the real reason"
+
+	# --- unknown target (2a) ---
+	$types = @{ "$SP" = @{ Details = 'UserMailbox'; Type = 'UserMailbox' } }   # target left unknown
+	$h = Run-PasteFull $SP $STt 'add' 'Mailbox' $types
+	Assert-NoLeak $h "unknown target"
+	Assert (@($h | Where-Object { $_ -like 'Skipping target 1 of 1 *' }).Count -ge 1) "C2 unknown target: a counts-only 'Skipping target' line"
+
+	# --- external No (add only) on a list (SP_SKIP) and a shared mailbox (SP_SKIP_MB) ---
+	$ext = 'zq9.ext@sentinel-contoso.test'   # external (not contoso.com)
+	$types = @{ "$ext" = @{ Details = 'MailContact'; Type = 'MailContact' }; "$STt" = @{ Details = 'MailUniversalDistributionGroup'; Type = 'MailUniversalDistributionGroup' } }
+	$h = Run-PasteFull $ext $STt 'add' 'DistributionList' $types $false   # No to bring-in
+	Assert-NoLeak $h "external No on a list"
+	Assert (@($h | Where-Object { $_ -like 'External addresses: 1 will be skipped*' }).Count -eq 1) "C2 external No: one counts-only external line"
+	Assert (@($h | Where-Object { $_ -like 'person 1 of 1: external, skipped on target 1 of 1 *' }).Count -ge 1) "C2 external No: the per-person skip line is counts only"
+	$types = @{ "$ext" = @{ Details = 'MailContact'; Type = 'MailContact' }; "$STt" = @{ Details = 'SharedMailbox'; Type = 'UserMailbox' } }
+	$h = Run-PasteFull $ext $STt 'add' 'Mailbox' $types $false
+	Assert-NoLeak $h "external shared-mailbox skip"
+	Assert (@($h | Where-Object { $_ -like "person 1 of 1: external, can't get mailbox access on target 1 of 1 *" }).Count -ge 1) "C2 external mailbox: the skip line is counts only"
+
+	# --- a harmless 'already there' error -> a counts-only nothing-to-do line, no identifier ---
+	$types = @{ "$SP" = @{ Details = 'UserMailbox'; Type = 'UserMailbox' }; "$STt" = @{ Details = 'MailUniversalDistributionGroup'; Type = 'MailUniversalDistributionGroup' } }
+	$h = Run-PasteFull $SP $STt 'add' 'DistributionList' $types $false 'Add-DistributionGroupMember' 'The recipient is already a member of the group.'
+	Assert-NoLeak $h "harmless already-there"
+	Assert (@($h | Where-Object { $_ -like 'person 1 of 1: nothing to do on target 1 of 1 *' }).Count -ge 1) "C2 harmless: a counts-only 'nothing to do' line"
+
+	# ================= C2 static: every Write-* in the handler is counts/labels only (AST) =================
+	Write-Host "C2 static: no Write-* in the PasteAddBtn handler carries a person/target/exception variable"
+	$blockText = $blockAst.Extent.Text
+	$writeCmds = @($blockAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Write-Host', 'Write-Output', 'Write-Warning', 'Write-Verbose', 'Write-Information') -contains "$($n.GetCommandName())" }, $true))
+	Assert ($writeCmds.Count -ge 7) "C2 static: found the handler's Write-* calls" "count=$($writeCmds.Count)"
+	# forbidden tokens (exact variable refs, plain or ${}-braced): the person/target/line/reason variables
+	$forbid = @('m', 'member', 'target', 'lineText', 'msg', 'why', 'failE')
+	$badWrites = @()
+	foreach ($w in $writeCmds) {
+		$txt = $w.Extent.Text
+		if ($txt -match 'timing:') { continue }   # the timing lines are exempt (they carry only counts + ms)
+		$hit = $false
+		foreach ($f in $forbid) {
+			if ($txt -match ('\$' + [regex]::Escape($f) + '(?![A-Za-z0-9_])') -or $txt -match ('\$\{' + [regex]::Escape($f) + '\}')) { $hit = $true; break }
+		}
+		if ($txt -match '\$_(?![A-Za-z0-9_])') { $hit = $true }
+		if ($hit) { $badWrites += $txt }
+	}
+	Assert ($badWrites.Count -eq 0) "C2 static: no non-timing Write-* references a person/target/line/reason variable" ("bad=" + (($badWrites | Select-Object -First 2) -join ' // '))
+	# the kept lines still exist
+	Assert ($blockText -match 'timing: checking' -and $blockText -match 'timing: pair') "C2 static: the counts-only timing lines are kept"
+	Assert ($blockText -match 'External addresses: \{0\} will be skipped') "C2 static: the external counts line is kept"
 }
 finally {
 	Set-Location $start

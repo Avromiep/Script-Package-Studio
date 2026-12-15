@@ -394,6 +394,11 @@ function Set-SpsDialogPlacement($Win, [hashtable]$Context = $null) {
 		# (never when placed Below). Fails open.
 		$reapply = {
 			try {
+				# IsVisibleChanged fires as soon as Visibility flips, BEFORE WPF lays the search line out, so the
+				# measured heights would still be the old ones. Force a layout pass first so Win.ActualHeight and
+				# the body height include the line. Its own try/catch: if UpdateLayout is missing (fake window) or
+				# throws, carry on with whatever Get-SpsDialogChrome can read - never fall into the outer catch.
+				try { $Win.UpdateLayout() } catch {}
 				$bh = $Win.FindName('DlgBodyHost')
 				if (-not $bh) { return }
 				$chrome = Get-SpsDialogChrome $Win
@@ -410,8 +415,11 @@ function Set-SpsDialogPlacement($Win, [hashtable]$Context = $null) {
 			$Context['Reapply'] = $reapply   # the test drives the re-apply (no real IsVisibleChanged event fires)
 		} else {
 			# Attach exactly once per dialog (a second Set-SpsDialogPlacement call must not add a second handler).
-			if (-not $script:SpsPlaced) { $script:SpsPlaced = [System.Collections.Generic.HashSet[int]]::new() }
-			if ($script:SpsPlaced.Add($Win.GetHashCode())) {
+			# Mark the window itself (a key in its Resources, like AcReg) rather than a script-level hash set
+			# keyed by GetHashCode(), so a hash collision between two live windows can never skip one's handlers.
+			$firstPlace = $false
+			try { if (-not $Win.Resources.Contains('SpsPlaced')) { $Win.Resources['SpsPlaced'] = $true; $firstPlace = $true } } catch { $firstPlace = $true }
+			if ($firstPlace) {
 				try { $sp = $Win.FindName('DlgSearchStatusPanel'); if ($sp) { $sp.Add_IsVisibleChanged({ & $reapply }.GetNewClosure()) } } catch {}
 				$Win.Add_ContentRendered({
 					try {

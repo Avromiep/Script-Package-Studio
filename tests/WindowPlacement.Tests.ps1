@@ -124,6 +124,21 @@ function New-FakeDialog([bool]$ThrowOnLeft = $false, $SearchPanel = $null, [bool
 	$win | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($n) if ($n -eq 'DlgBodyHost') { return $this._Body }; if ($n -eq 'DlgSearchStatusPanel') { return $this._Search }; return $null }
 	return $win
 }
+# A fake with REAL (non-zero) heights, as after a layout pass, plus an UpdateLayout() method. Before the
+# search line is laid out, window = body + 42 (chrome 42); UpdateLayout() grows the window to body + 42 + 31
+# = body + 73 (chrome 73) and records that it ran - so Get-SpsDialogChrome reads the OLD chrome until the
+# re-apply calls UpdateLayout. Used only by the F7 test; the heights path (window - body) drives the chrome.
+function New-FakeLayoutDialog([double]$BodyHeight = 358.0, $SearchPanel = $null) {
+	$bodyHost = [pscustomobject]@{ _Max = 0.0; ActualHeight = $BodyHeight }
+	$bodyHost | Add-Member -MemberType ScriptProperty -Name MaxHeight -Value { $this._Max } -SecondValue { param($v) $this._Max = $v }
+	$win = [pscustomobject]@{ _Left = 0.0; _Top = 0.0; ActualHeight = ($BodyHeight + 42.0); WindowStartupLocation = ''; Owner = 'UNSET'; _Body = $bodyHost; _Search = $SearchPanel; _LayoutCalls = 0; Resources = @{} }
+	$win | Add-Member -MemberType ScriptProperty -Name Left -Value { $this._Left } -SecondValue { param($v) $this._Left = $v }
+	$win | Add-Member -MemberType ScriptProperty -Name Top  -Value { $this._Top } -SecondValue { param($v) $this._Top = $v }
+	$win | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($n) if ($n -eq 'DlgBodyHost') { return $this._Body }; if ($n -eq 'DlgSearchStatusPanel') { return $this._Search }; return $null }
+	# Lay out: the search line now takes real space, so the window grows by the panel height (31).
+	$win | Add-Member -MemberType ScriptMethod -Name UpdateLayout -Value { $this._LayoutCalls++; $this.ActualHeight = $this._Body.ActualHeight + 42.0 + 31.0 }
+	return $win
+}
 $ctx = @{ Work = (Rect 0 0 1920 1040); Bar = (Rect 660 980 600 46); OwnerCenter = (Pt 960 520); Scale = 1.0; W = 480.0; H = 400.0 }
 
 # (a) a normal fake window: Left/Top set from the math, body MaxHeight set, Manual, Owner untouched
@@ -216,6 +231,24 @@ $threwE = $false
 try { & $ctxE.Reapply } catch { $threwE = $true }
 Assert (-not $threwE) "F1(e) a throwing re-apply never throws out"
 Assert ($reLog.Count -eq 1 -and $reLog[0] -match 'placement skipped') "F1(e) the re-apply logs exactly one fixed line" "count=$($reLog.Count)"
+
+# ===================== F7: the re-apply measures AFTER layout =====================
+# IsVisibleChanged fires before WPF lays the search line out, so the chrome is still the old 42 at that moment.
+# The re-apply must UpdateLayout first, then read the now-correct chrome (73). Without that the dialog grows
+# ~31px into the strip. The fake keeps window = body + 42 until UpdateLayout() grows it to body + 73.
+Write-Host "F7 re-apply updates layout before measuring the chrome"
+$keepTopF7 = 980 - 8
+$winF7 = New-FakeLayoutDialog 358 (New-FakePanel 'Collapsed' 31)
+Set-SpsDialogPlacement $winF7 $ctxP
+Assert ((Get-SpsDialogChrome $winF7) -eq 42) "F7 before layout the measured chrome is 42 (window - body)" "chrome=$(Get-SpsDialogChrome $winF7)"
+# the search line becomes visible, but WPF has not laid it out yet: heights are unchanged
+$winF7._Search.Visibility = 'Visible'
+Assert ($winF7._LayoutCalls -eq 0) "F7 no layout pass yet"
+& $ctxP.Reapply
+Assert ($winF7._LayoutCalls -ge 1) "F7 the re-apply called UpdateLayout" "calls=$($winF7._LayoutCalls)"
+Assert ((Get-SpsDialogChrome $winF7) -eq 73) "F7 after the re-apply the chrome used is 73 (window grew by the line)" "chrome=$(Get-SpsDialogChrome $winF7)"
+$bottomF7 = $winF7.Top + (Get-SpsDialogChrome $winF7) + $winF7._Body.MaxHeight
+Assert ($bottomF7 -le ($keepTopF7 + 0.001)) "F7 with the real chrome the window bottom stays at/above the keep-out top" "bottom=$bottomF7 keepTop=$keepTopF7"
 
 # ===================== F5: NoRoom =====================
 Write-Host "F5 NoRoom: no cap, no correction, logged once"

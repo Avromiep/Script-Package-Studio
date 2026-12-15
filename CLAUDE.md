@@ -16,3 +16,4 @@
 - Tests mock Exchange and Graph and never connect to a real tenant. Manual checks use a test account only.
 - Never edit or delete a GitHub release or tag. No force-push. Nothing is released until Avromi types "release it".
 - When you change a script or feature, update that script's in-app instructions to match, and the README if it's affected. If nothing needs updating, say "no docs affected."
+- A popup, dialog or secondary window that SPS creates must never cover the main window's progress area (the status strip with MainProgress and the "Currently working on" bar). Every such window is built by New-StyledDialog, which places it clear of that strip and makes its content scroll if it is too tall; placement fails open and never changes Owner, modality, Lock-ScriptWindow or tenant checks. Windows SPS cannot place are on the named allowlist in tests/WindowPlacement.Tests.ps1; a new window-creation form must be added there with a reason.

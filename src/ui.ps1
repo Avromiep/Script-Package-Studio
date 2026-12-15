@@ -192,7 +192,9 @@ function New-StyledDialog {
 				</Grid>
 			</Border>
 			<Grid Grid.Row="2">
+				<ScrollViewer x:Name="DlgBodyHost" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
 $BodyXaml
+				</ScrollViewer>
 			</Grid>
 			<Border Grid.Row="1" x:Name="DlgSearchStatusPanel" Background="{DynamicResource PanelBrush}"
 					BorderBrush="{DynamicResource StrokeSoftBrush}" BorderThickness="0,0,0,1" Padding="16,7" Visibility="Collapsed">
@@ -221,7 +223,160 @@ $BodyXaml
 	}
 	$ownerWin = if ($Owner) { $Owner } elseif ($script:Window -and $script:Window.IsVisible) { $script:Window } else { $null }
 	if ($ownerWin) { $win.Owner = $ownerWin }
+	# B3: one place that positions EVERY dialog this factory builds clear of the main window's progress
+	# strip and caps its scroll height. SourceInitialized runs after the caller filled the body and before
+	# it is drawn. Fails open (Set-SpsDialogPlacement swallows its own errors), so a dialog always shows.
+	$win.Add_SourceInitialized({ Set-SpsDialogPlacement $win }.GetNewClosure())
 	return $win
+}
+
+# ---- B3: keep every SPS dialog off the main window's progress strip ------------------------------
+# PURE helpers (DIP numbers only; no WPF), so the tests drive them directly. Rects are hashtables
+# @{ Left; Top; Width; Height }; OwnerCenter is @{ X; Y }.
+function Convert-PxToDip([double]$Px, [double]$Scale) {
+	if ($Scale -le 0) { return $Px }
+	return $Px / $Scale
+}
+# Decide where a child dialog (W x H) should sit so it never covers the keep-out (the bar grown by Gap).
+# Returns @{ Left; Top; Height (0 = natural) ; Scroll ; Reason }. Reason: Clear | Above | Below | NoRoom.
+function Get-SpsDialogPlacement {
+	param($Work, $Bar, $OwnerCenter, [double]$W, [double]$H, [double]$Gap = 8, [double]$MinBand = 240)
+	$wl = [double]$Work.Left; $wt = [double]$Work.Top
+	$wr = $wl + [double]$Work.Width; $wb = $wt + [double]$Work.Height
+	# default: centre on the owner, clamped inside the work area
+	$defLeft = [double]$OwnerCenter.X - $W / 2.0
+	$defLeft = [Math]::Max($wl, [Math]::Min($defLeft, $wr - $W))
+	$defTop = [double]$OwnerCenter.Y - $H / 2.0
+	$defTop = [Math]::Max($wt, [Math]::Min($defTop, $wb - $H))
+	$res = @{ Left = $defLeft; Top = $defTop; Height = 0.0; Scroll = $false; Reason = 'Clear' }
+	if (-not $Bar) { return $res }
+	$bl = [double]$Bar.Left; $bt = [double]$Bar.Top
+	$br = $bl + [double]$Bar.Width; $bb = $bt + [double]$Bar.Height
+	# keep-out = the bar grown by Gap, its bottom clamped into the work area
+	$keepTop = $bt - $Gap
+	$keepBottom = [Math]::Min($bb + $Gap, $wb)
+	$keepLeft = $bl - $Gap
+	$keepRight = $br + $Gap
+	# only a child that overlaps the keep-out horizontally has to dodge it vertically
+	$overlapH = ($defLeft -lt $keepRight) -and (($defLeft + $W) -gt $keepLeft)
+	if (-not $overlapH) { return $res }
+	$bandAbove = $keepTop - $wt
+	$bandBelow = $wb - $keepBottom
+	$useBelow = ($bandAbove -lt $MinBand) -and ($bandBelow -gt $bandAbove)
+	$band = if ($useBelow) { $bandBelow } else { $bandAbove }
+	if ($band -lt 120) { $res.Reason = 'NoRoom'; return $res }   # too small to usefully move - keep default
+	if ($useBelow) {
+		$regionTop = $keepBottom; $regionBottom = $wb; $res.Reason = 'Below'
+	} else {
+		$regionTop = $wt; $regionBottom = $keepTop; $res.Reason = 'Above'
+	}
+	$res.Left = $defLeft   # horizontal stays centred-on-owner (already clamped)
+	if ($H -gt $band) {
+		$res.Height = $band; $res.Scroll = $true; $res.Top = $regionTop
+	} else {
+		$top = [double]$OwnerCenter.Y - $H / 2.0
+		$top = [Math]::Max($regionTop, [Math]::Min($top, $regionBottom - $H))
+		$res.Top = $top
+	}
+	return $res
+}
+# Shrink + move the MAIN window into the work area, lowering MinW/MinH only as far as needed (MinH floored
+# at 420). Returns @{ Left; Top; Width; Height; MinW; MinH }.
+function Get-SpsMainFit {
+	param([double]$Left, [double]$Top, [double]$W, [double]$H, [double]$MinW, [double]$MinH, $Work)
+	$wl = [double]$Work.Left; $wt = [double]$Work.Top
+	$ww = [double]$Work.Width; $wh = [double]$Work.Height
+	$newW = [Math]::Min($W, $ww)
+	$newH = [Math]::Min($H, $wh)
+	$newMinW = [Math]::Min($MinW, $ww)
+	$newMinH = [Math]::Max(420.0, [Math]::Min($MinH, $wh))
+	$newLeft = [Math]::Max($wl, [Math]::Min($Left, $wl + $ww - $newW))
+	$newTop = [Math]::Max($wt, [Math]::Min($Top, $wt + $wh - $newH))
+	return @{ Left = $newLeft; Top = $newTop; Width = $newW; Height = $newH; MinW = $newMinW; MinH = $newMinH }
+}
+# The work area (DIP) of the monitor holding the main window's status strip; falls back to the primary
+# work area. System.Windows.Forms is loaded lazily, only here and in Set-SpsDialogPlacement.
+function Get-SpsWorkArea($Main) {
+	try {
+		Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+		$h = (New-Object System.Windows.Interop.WindowInteropHelper $Main).Handle
+		$scr = [System.Windows.Forms.Screen]::FromHandle($h)
+		$wa = $scr.WorkingArea
+		$src = [System.Windows.PresentationSource]::FromVisual($Main)
+		$m = if ($src) { $src.CompositionTarget.TransformFromDevice } else { $null }
+		$sx = if ($m) { [double]$m.M11 } else { 1.0 }
+		$sy = if ($m) { [double]$m.M22 } else { 1.0 }
+		return @{ Left = ($wa.Left * $sx); Top = ($wa.Top * $sy); Width = ($wa.Width * $sx); Height = ($wa.Height * $sy) }
+	} catch {
+		$wa = [System.Windows.SystemParameters]::WorkArea
+		return @{ Left = [double]$wa.Left; Top = [double]$wa.Top; Width = [double]$wa.Width; Height = [double]$wa.Height }
+	}
+}
+# WRAPPER: read the real window + monitor (or a test -Context), run the pure math, set Left/Top + the body
+# scroll cap. Fails open: any throw is caught, logged once as a fixed line + the exception type (no title
+# or body text), and the dialog still shows. With -Context it skips the live gates and uses the context.
+function Set-SpsDialogPlacement($Win, [hashtable]$Context = $null) {
+	$log = { param($m) try { Write-Host $m } catch {} }
+	try {
+		if ($Context) {
+			if ($Context.Log) { $log = $Context.Log }
+			$work = $Context.Work; $bar = $Context.Bar; $owner = $Context.OwnerCenter
+		} else {
+			if ($env:SP_SHOT -or $env:SP_TEST) { return }
+			$main = $script:Window
+			if (-not $main -or -not $main.IsVisible -or $main.WindowState -eq [System.Windows.WindowState]::Minimized) { return }
+			$work = Get-SpsWorkArea $main
+			$strip = $null; try { $strip = $script:UI.StatusStrip } catch {}
+			if (-not $strip) { return }
+			$tl = $strip.PointToScreen([System.Windows.Point]::new(0, 0))
+			$src = [System.Windows.PresentationSource]::FromVisual($main)
+			$mx = if ($src) { [double]$src.CompositionTarget.TransformFromDevice.M11 } else { 1.0 }
+			$my = if ($src) { [double]$src.CompositionTarget.TransformFromDevice.M22 } else { 1.0 }
+			$bar = @{ Left = ($tl.X * $mx); Top = ($tl.Y * $my); Width = ([double]$strip.ActualWidth); Height = ([double]$strip.ActualHeight) }
+			$owner = @{ X = ([double]$main.Left + [double]$main.ActualWidth / 2.0); Y = ([double]$main.Top + [double]$main.ActualHeight / 2.0) }
+		}
+		# measure the dialog (or take W/H from the context)
+		if ($Context -and $Context.ContainsKey('W') -and $Context.ContainsKey('H')) {
+			$W = [double]$Context.W; $H = [double]$Context.H
+		} else {
+			$content = $Win.Content
+			try { $content.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity)) } catch {}
+			$ds = $content.DesiredSize
+			$W = [double]$ds.Width; $H = [double]$ds.Height
+		}
+		$p = Get-SpsDialogPlacement -Work $work -Bar $bar -OwnerCenter $owner -W $W -H $H
+		if ($p.Reason -eq 'NoRoom') { & $log 'This screen is too small to keep this window clear of the progress bar.' }
+		$Win.WindowStartupLocation = 'Manual'   # WPF coerces the string; keeps this path free of WPF types so tests can drive it
+		$Win.Left = $p.Left
+		$Win.Top = $p.Top
+		# ALWAYS cap the body so a dialog that grows after opening scrolls instead of covering the strip.
+		$bodyHost = $Win.FindName('DlgBodyHost')
+		if ($bodyHost) {
+			$outside = 42.0
+			try { $sp = $Win.FindName('DlgSearchStatusPanel'); if ($sp -and "$($sp.Visibility)" -eq 'Visible') { $outside += [double]$sp.ActualHeight } } catch {}
+			$keepTop = [double]$bar.Top - 8.0
+			$capBottom = if ($p.Reason -eq 'Below') { ([double]$work.Top + [double]$work.Height) } else { $keepTop }
+			$max = $capBottom - $p.Top - $outside
+			if ($max -lt 80) { $max = 80.0 }
+			$bodyHost.MaxHeight = $max
+		}
+		# real render only: correct Top/MaxHeight once if the drawn window still dips below the keep-out.
+		if (-not $Context) {
+			$Win.Add_ContentRendered({
+				try {
+					$kt = [double]$bar.Top - 8.0
+					if (($Win.Top + $Win.ActualHeight) -gt $kt -and $p.Reason -ne 'Below') {
+						$newTop = [Math]::Max([double]$work.Top, $kt - $Win.ActualHeight)
+						$Win.Top = $newTop
+						$bh = $Win.FindName('DlgBodyHost')
+						if ($bh) { $m2 = $kt - $newTop - 42.0; if ($m2 -lt 80) { $m2 = 80.0 }; $bh.MaxHeight = $m2 }
+					}
+				} catch {}
+			}.GetNewClosure())
+		}
+	} catch {
+		& $log ('Dialog placement skipped (' + $_.Exception.GetType().Name + ').')
+	}
 }
 
 function Set-DialogTitle($Win, [string]$Text) {

@@ -12,7 +12,14 @@ $mg = Join-Path $repo 'MainGUI.ps1'
 $s1 = Join-Path $repo 'src\scripts1.ps1'
 
 # ---- fake UI the helpers write to ----
-$script:UI = [pscustomobject]@{ StatusText = [pscustomobject]@{ Text = '' }; StatusDetail = [pscustomobject]@{ Text = '' } }
+$script:UI = [pscustomobject]@{
+	StatusText     = [pscustomobject]@{ Text = '' }
+	StatusDetail   = [pscustomobject]@{ Text = '' }
+	TargetPanel    = [pscustomobject]@{ Visibility = 'Hidden' }
+	TargetLabel    = [pscustomobject]@{ Text = '' }
+	TargetDetail   = [pscustomobject]@{ Text = '' }
+	TargetProgress = [pscustomobject]@{ Value = 0; Visibility = 'Hidden' }
+}
 $progressBar1 = [pscustomobject]@{ Value = 0 }
 $script:UiClock = [System.Diagnostics.Stopwatch]::StartNew()
 $script:LastPumpTick = -1000000
@@ -23,8 +30,8 @@ $script:LastRecipientRaw = ''
 # Dot-source at THIS (script) scope so the functions are visible to the whole test, not trapped in a helper.
 $mgast = [System.Management.Automation.Language.Parser]::ParseFile($mg, [ref]$null, [ref]$null)
 $s1ast = [System.Management.Automation.Language.Parser]::ParseFile($s1, [ref]$null, [ref]$null)
-$wantMg = 'Update-UiNow','Set-ItemStatusText','Set-ItemStatus','Set-StatusDetail','Set-LoopProgress','Step-Progress','Complete-Progress','Format-DoneText','Get-ThroughputText','Format-TpDuration','Reset-Throughput'
-$wantS1 = 'Get-RecipientCategory','Get-LastRecipientRaw','Get-RecipientTypeName','Get-EmailsFromText','Get-AcceptedDomainList','Test-IsExternalAddress','Test-HarmlessMemberError','Show-PasteMembersDialog'
+$wantMg = 'Update-UiNow','Set-ItemStatusText','Set-ItemStatus','Set-StatusDetail','Set-LoopProgress','Step-Progress','Complete-Progress','Format-DoneText','Get-ThroughputText','Format-TpDuration','Reset-Throughput','Get-StepsPerPerson','Get-TargetProgress','Set-TargetProgress','Clear-TargetProgress'
+$wantS1 = 'Get-RecipientCategory','Get-LastRecipientRaw','Get-RecipientTypeName','Get-EmailsFromText','Get-AcceptedDomainList','Test-IsExternalAddress','Test-HarmlessMemberError','Show-PasteMembersDialog','Get-PeoplePrefill','Test-UntouchedPrefill'
 $texts = @()
 foreach ($fn in $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ($wantMg -contains $fn.Name) { $texts += $fn.Extent.Text } }
 foreach ($fn in $s1ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ($wantS1 -contains $fn.Name) { $texts += $fn.Extent.Text } }
@@ -77,7 +84,11 @@ foreach ($n in 'Get-Recipient','Get-AcceptedDomain','Add-MailboxPermission','Rem
 }
 
 # UI/dialog mocks
-function Update-UiNow([bool]$Throttle = $false) { $script:Log.Add("pump $($script:UI.StatusText.Text)|$($script:UI.StatusDetail.Text)|$([int]$progressBar1.Value)") }
+function Update-UiNow([bool]$Throttle = $false) {
+	$script:Log.Add("pump $($script:UI.StatusText.Text)|$($script:UI.StatusDetail.Text)|$([int]$progressBar1.Value)")
+	# B2: whenever the per-target panel is visible, record its label + bar value right after the pump.
+	if ("$($script:UI.TargetPanel.Visibility)" -eq 'Visible') { $script:Log.Add("tp $($script:UI.TargetLabel.Text)|$([int]$script:UI.TargetProgress.Value)") }
+}
 function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:Log.Add("popup $Title") }
 function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '') { $script:Log.Add("confirm $Title"); return $script:ConfirmAnswer }
 function Lock-ScriptWindow($Window) { if ($script:LockDepth -gt 0) { $script:NestedLock = $true }; $script:LockDepth++; $script:Log.Add('lock') }
@@ -113,6 +124,7 @@ function Run-Paste([string]$People, [string]$Targets, [string]$Action, [string]$
 	$script:SignedIn = $SignedIn; $script:TenantBusy = $TenantBusy
 	$script:Log = [System.Collections.Generic.List[string]]::new()
 	$progressBar1.Value = 0; $script:UI.StatusText.Text = ''; $script:UI.StatusDetail.Text = ''
+	$script:UI.TargetPanel.Visibility = 'Hidden'; $script:UI.TargetProgress.Value = 0; $script:UI.TargetLabel.Text = ''; $script:UI.TargetDetail.Text = ''
 	Reset-Throughput; $script:LockDepth = 0; $script:NestedLock = $false
 	# capture the handler's own "timing:" and "Failed:" Write-Host lines (function-scoped, so the test's
 	# own PASS/FAIL printing is untouched once this returns).
@@ -122,6 +134,10 @@ function Run-Paste([string]$People, [string]$Targets, [string]$Action, [string]$
 }
 function IdxFirst($log, [string]$needle) { for ($k = 0; $k -lt $log.Count; $k++) { if ($log[$k] -like "*$needle*") { return $k } }; return -1 }
 function Bars($log) { @($log | Where-Object { $_ -like 'pump *' } | ForEach-Object { [int]($_ -split '\|')[-1] }) }
+# B2: the per-target bar values, in order (the number after the last | on each 'tp ' line).
+function Tps($log)  { @($log | Where-Object { $_ -like 'tp *' } | ForEach-Object { [int](($_ -split '\|')[-1]) }) }
+function TpLabels($log) { @($log | Where-Object { $_ -like 'tp *' } | ForEach-Object { ($_ -replace '^tp ', '') -replace '\|[0-9]+$', '' }) }
+function SeqEq($a, $b) { if (@($a).Count -ne @($b).Count) { return $false }; for ($i = 0; $i -lt @($a).Count; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }; return $true }
 
 $start = Get-Location
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('sps-paste-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -259,6 +275,182 @@ try {
 	Assert ((IdxFirst $log 'popup ') -ge 0 -and (IdxFirst $log 'close') -lt 0) "(i) tenant switching: a notice shown, the list unchanged (not closed)"
 	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'add' 'Mailbox' $types $false $false $false   # signed out, not switching
 	Assert ((IdxFirst $log 'getrecipient ') -lt 0 -and (IdxFirst $log 'start ') -lt 0 -and (IdxFirst $log 'lock') -lt 0 -and (IdxFirst $log 'popup ') -ge 0) "(i) signed out: same refusal (no lookup, no grant, no lock, a notice)"
+
+	# ================= B2: per-target progress bar =================
+	$p3 = "a@contoso.com`nb@contoso.com`nc@contoso.com"   # 3 people
+	# A: mailbox add + remove -> 2 steps per person -> 0,16,33,50,66,83,100
+	Write-Host "B2 mailbox add: per-target bar 0,16,33,50,66,83,100"
+	$types = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$log = Run-Paste $p3 'shared@contoso.com' 'add' 'Mailbox' $types
+	Assert (SeqEq (Tps $log) @(0,16,33,50,66,83,100)) "B2 mailbox add bar = 0,16,33,50,66,83,100" ("tp=" + ((Tps $log) -join ','))
+	Assert (@(TpLabels $log)[0] -like '*shared@contoso.com*') "B2 the per-target label names the target" ("label=" + @(TpLabels $log)[0])
+	Write-Host "B2 mailbox remove: same sequence"
+	$log = Run-Paste $p3 'shared@contoso.com' 'remove' 'Mailbox' $types
+	Assert (SeqEq (Tps $log) @(0,16,33,50,66,83,100)) "B2 mailbox remove bar = 0,16,33,50,66,83,100" ("tp=" + ((Tps $log) -join ','))
+	# B: distribution-list add + remove -> 1 step -> 0,33,66,100
+	Write-Host "B2 distribution-list add/remove: 0,33,66,100"
+	$typesDl = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste $p3 'dl@contoso.com' 'add' 'DistributionList' $typesDl
+	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 distribution-list add bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
+	$log = Run-Paste $p3 'dl@contoso.com' 'remove' 'DistributionList' $typesDl
+	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 distribution-list remove bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
+	# group add + remove -> 1 step -> 0,33,66,100
+	Write-Host "B2 Microsoft 365 group add/remove: 0,33,66,100"
+	$typesG = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'grp@contoso.com'=@{Details='GroupMailbox';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste $p3 'grp@contoso.com' 'add' 'UnifiedGroup' $typesG
+	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 group add bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
+	$log = Run-Paste $p3 'grp@contoso.com' 'remove' 'UnifiedGroup' $typesG
+	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 group remove bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
+
+	# two targets: the bar resets to 0 for the second and still ends at 100; it never goes down WITHIN a target
+	Write-Host "B2 two mailbox targets: resets to 0 for the second, ends at 100"
+	$types2 = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 's1@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'}; 's2@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$log = Run-Paste $p3 "s1@contoso.com`ns2@contoso.com" 'add' 'Mailbox' $types2
+	$tps = Tps $log
+	Assert (SeqEq $tps @(0,16,33,50,66,83,100,0,16,33,50,66,83,100)) "B2 two targets: 0..100 then 0..100" ("tp=" + ($tps -join ','))
+	$lbls = @(TpLabels $log)
+	Assert ($lbls[0] -like '*s1@contoso.com*' -and $lbls[-1] -like '*s2@contoso.com*') "B2 each target's label names its own target"
+	# the per-target bar never decreases WITHIN one target (the reset only happens at a target boundary, back to 0)
+	$downWithin = $false; for ($k=1; $k -lt $tps.Count; $k++) { if ($tps[$k] -lt $tps[$k-1] -and $tps[$k] -ne 0) { $downWithin = $true } }
+	Assert (-not $downWithin) "B2 within a target the bar never drops (only a boundary reset to 0)"
+
+	# a mailbox pair whose FIRST step fails: no mid-pair value for that pair; target still ends at 100
+	Write-Host "B2 mailbox first-step failure: no mid value, ends 100"
+	$typesF = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$script:FailCmd = 'Add-MailboxPermission'; $script:FailMsg = 'nope'
+	$log = Run-Paste 'a@contoso.com' 'shared@contoso.com' 'add' 'Mailbox' $typesF
+	$script:FailCmd = ''; $script:FailMsg = ''
+	Assert (SeqEq (Tps $log) @(0,100)) "B2 first-step failure: only 0 then 100 (no 50 mid value)" ("tp=" + ((Tps $log) -join ','))
+
+	# an unknown target shows a 'Skipped' label at a full bar
+	Write-Host "B2 unknown target: 'Skipped ...' at 100"
+	$typesU = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'nope@contoso.com'='UNKNOWN' }
+	$log = Run-Paste 'a@contoso.com' 'nope@contoso.com' 'add' 'Mailbox' $typesU
+	Assert (SeqEq (Tps $log) @(100)) "B2 unknown target: one tp entry at 100" ("tp=" + ((Tps $log) -join ','))
+	Assert (@(TpLabels $log)[0] -like 'Skipped nope@contoso.com*') "B2 unknown target: label says 'Skipped <target>'" ("label=" + @(TpLabels $log)[0])
+
+	# new pumps are bounded: extra pumps beyond one-per-pair <= mailbox pairs + targets (3x1 mailbox: 3+1=4)
+	Write-Host "B2 new pumps bounded by mailbox-pairs + targets"
+	$log = Run-Paste $p3 'shared@contoso.com' 'add' 'Mailbox' $types
+	$tpCount = (Tps $log).Count; $pairs = 3; $mailboxPairs = 3; $tgts = 1
+	Assert (($tpCount - $pairs) -le ($mailboxPairs + $tgts)) "B2 (tp - pairs) <= mailboxPairs + targets" "tp=$tpCount pairs=$pairs"
+
+	# Get-TargetProgress is pure: 4 people x 1 step -> 0,25,50,75,100 and the Floor rule (2 of 3 = 66)
+	Write-Host "B2 Get-TargetProgress units"
+	$seq = @(0,1,2,3,4 | ForEach-Object { (Get-TargetProgress 4 1 $_ 0).Percent })
+	Assert (SeqEq $seq @(0,25,50,75,100)) "B2 Get-TargetProgress 4x1 = 0,25,50,75,100" ("got=" + ($seq -join ','))
+	Assert ((Get-TargetProgress 3 1 2 0).Percent -eq 66) "B2 Get-TargetProgress floors (2 of 3 = 66, not 67)"
+	Assert ((Get-StepsPerPerson 'Mailbox') -eq 2 -and (Get-StepsPerPerson 'DistributionList') -eq 1 -and (Get-StepsPerPerson 'UnifiedGroup') -eq 1) "B2 Get-StepsPerPerson: mailbox 2, else 1"
+	Assert ((Get-TargetProgress 3 2 9 9).Percent -eq 100) "B2 Get-TargetProgress caps at 100 when over-counted"
+
+	# the progress functions never log a name, sleep, use a timer, or set an indeterminate bar
+	Write-Host "B2 progress functions stay silent + synchronous"
+	$progTexts = ''
+	foreach ($fn in $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ('Get-TargetProgress','Set-TargetProgress','Clear-TargetProgress','Get-StepsPerPerson' -contains $fn.Name) { $progTexts += "`n" + $fn.Extent.Text } }
+	Assert ($progTexts -notmatch 'Write-Host' -and $progTexts -notmatch 'Write-Output' -and $progTexts -notmatch 'Start-Sleep' -and $progTexts -notmatch 'Set-ItemStatus') "B2 progress fns: no Write-Host/Output/Sleep/Set-ItemStatus"
+	Assert ($progTexts -notmatch 'DispatcherTimer' -and $progTexts -notmatch 'IsIndeterminate') "B2 progress fns: no timer, no indeterminate bar"
+
+	# the setters swallow a throwing control: Set-TargetProgress / Clear-TargetProgress never throw out
+	Write-Host "B2 a throwing target control doesn't escape the setters"
+	$savedLabel = $script:UI.TargetLabel
+	$throwLabel = [pscustomobject]@{}; $throwLabel | Add-Member -MemberType ScriptProperty -Name Text -Value { 'x' } -SecondValue { throw 'boom setting label' }
+	$script:UI.TargetLabel = $throwLabel
+	$threw = $false
+	try { Set-TargetProgress 'x@contoso.com' 'shared mailbox' 3 2 1 1; Clear-TargetProgress } catch { $threw = $true }
+	$script:UI.TargetLabel = $savedLabel
+	Assert (-not $threw) "B2 a throwing TargetLabel setter is swallowed inside Set-/Clear-TargetProgress"
+	# and a full run with a throwing control still completes the grants (setters never break the loop)
+	$throwLabel2 = [pscustomobject]@{}; $throwLabel2 | Add-Member -MemberType ScriptProperty -Name Text -Value { 'x' } -SecondValue { throw 'boom' }
+	$typesT = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$script:people = 'a@contoso.com'; $script:targets = 'shared@contoso.com'; $script:isRemove = $false; $script:kind = 'Mailbox'
+	$script:MockTypes = $typesT; $script:ConfirmAnswer = $false; $script:SignedIn = $true; $script:TenantBusy = $false
+	$script:Log = [System.Collections.Generic.List[string]]::new(); $progressBar1.Value = 0
+	$script:UI.StatusText.Text = ''; $script:UI.StatusDetail.Text = ''; $script:UI.TargetPanel.Visibility = 'Hidden'; $script:UI.TargetProgress.Value = 0; $script:UI.TargetDetail.Text = ''
+	$script:UI.TargetLabel = $throwLabel2   # swap AFTER the reset so the reset doesn't hit the throwing setter
+	Reset-Throughput; $script:LockDepth = 0; $script:NestedLock = $false
+	function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$a) $line = ($a -join ' '); if ($line -like 'timing:*' -or $line -like 'Failed:*') { $script:Log.Add($line) } }
+	try { Show-PasteMembersDialog -Action 'add' -TargetKind 'Mailbox' } catch { $script:Log.Add("threw $($_.Exception.Message)") }
+	Remove-Item function:Write-Host -ErrorAction SilentlyContinue
+	$script:UI.TargetLabel = $savedLabel
+	Assert ((IdxFirst $script:Log 'threw ') -lt 0 -and (IdxFirst $script:Log 'start Add-MailboxPermission shared@contoso.com ') -ge 0) "B2 a throwing TargetLabel setter is swallowed; the run still grants"
+
+	# ================= B1: pre-fill + dedupe/merge helpers =================
+	Write-Host "B1 Get-PeoplePrefill trims + handles null/blank"
+	Assert ((Get-PeoplePrefill $null) -eq '') "B1 Get-PeoplePrefill null -> ''"
+	Assert ((Get-PeoplePrefill '   ') -eq '') "B1 Get-PeoplePrefill blank -> ''"
+	Assert ((Get-PeoplePrefill "  bob@contoso.com `n") -eq 'bob@contoso.com') "B1 Get-PeoplePrefill trims"
+	Write-Host "B1 Test-UntouchedPrefill compares trimmed text"
+	Assert (Test-UntouchedPrefill "bob@contoso.com" "bob@contoso.com") "B1 untouched: equal"
+	Assert (Test-UntouchedPrefill " bob@contoso.com " "bob@contoso.com") "B1 untouched: ignores surrounding whitespace"
+	Assert (-not (Test-UntouchedPrefill "bob@contoso.com`nnew@contoso.com" "bob@contoso.com")) "B1 edited (added a line) -> not untouched"
+	Assert (-not (Test-UntouchedPrefill "bob@contoso.com" "")) "B1 no prefill -> never 'untouched'"
+
+	# static: all six Paste List callers pass -PeoplePrefill from the member box
+	Write-Host "B1 all six callers pass -PeoplePrefill from the member box"
+	$s3 = Join-Path $repo 'src\scripts3.ps1'
+	$s1txt = Get-Content $s1 -Raw; $s3txt = Get-Content $s3 -Raw
+	$callCount = ([regex]::Matches($s1txt, 'Show-PasteMembersDialog[^\r\n]*-PeoplePrefill')).Count + ([regex]::Matches($s3txt, 'Show-PasteMembersDialog[^\r\n]*-PeoplePrefill')).Count
+	Assert ($callCount -ge 5) "B1 at least five Show-PasteMembersDialog callers pass -PeoplePrefill" "got=$callCount"
+	$callTotal = ([regex]::Matches($s1txt, 'Show-PasteMembersDialog\b')).Count + ([regex]::Matches($s3txt, 'Show-PasteMembersDialog\b')).Count - 1   # minus the function definition in scripts1
+	Assert ($callCount -eq $callTotal) "B1 EVERY Show-PasteMembersDialog call passes -PeoplePrefill" "withPrefill=$callCount calls=$callTotal"
+
+	# the dialog applies the prefill to the paste box AFTER the TextChanged handler is attached (so the
+	# preview fills), and the Load-people section exists only in ADD mode. Checked in source (real
+	# New-PasteMembersDialog builds live WPF controls that can't run headless).
+	$npd = ($s1ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'New-PasteMembersDialog' }, $false))[0].Extent.Text
+	$ixTc = $npd.IndexOf('Add_TextChanged'); $ixPf = $npd.IndexOf('$pasteBox.Text = $pp')
+	Assert ($ixTc -ge 0 -and $ixPf -ge 0 -and $ixTc -lt $ixPf) "B1 the dialog applies the prefill after attaching TextChanged"
+	Assert ($npd -match '\(-not \$isRemove\) -and \$copyFromBtn') "B1 the Load-people section is add-mode only (guarded by -not isRemove)"
+
+	# ---- B1 merge: drive the REAL CopyFromBtn Add_Click block with fakes ----
+	Write-Host "B1 merge: untouched prefill merges loaded people without asking; dupes dropped"
+	$copyAst = $s1ast.Find({ param($a) $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and $a.Extent.Text -match 'Get-SourceMembers -Source \$source' }, $true)
+	if (-not $copyAst) { Write-Host "  FAIL  could not find the CopyFromBtn block" -ForegroundColor Red; exit 1 }
+	$script:CopyBlock = $copyAst.ScriptBlock.GetScriptBlock()
+	function Get-CopyTenantStamp { return @{ Key = 'tenantA'; Active = $true; Switching = $false } }
+	function Run-Copy([string]$BoxText, [string]$Prefill, [string[]]$LoadedEmails, [bool]$Confirm = $false) {
+		$script:ConfirmAnswer = $Confirm
+		$script:Log = [System.Collections.Generic.List[string]]::new()
+		$copyFromInput  = [pscustomobject]@{ Text = 'src@contoso.com' }
+		$copyFromNote   = [pscustomobject]@{ Text = ''; Visibility = '' }
+		$copyFromWhich  = [pscustomobject]@{ SelectedIndex = 0 }
+		$targetsPreview = [pscustomobject]@{ Text = '' }
+		$pasteBox       = [pscustomobject]@{ Text = $BoxText }
+		$copyState      = [pscustomobject]@{ Stamp = $null }
+		$copyNotLoaded  = [pscustomobject]@{ Visibility = ''; Header = '' }
+		$copyNotBody    = [pscustomobject]@{ Text = '' }
+		$rightsWarning  = $null
+		$win            = $null
+		$peoplePrefillText = $Prefill
+		function Get-SourceMembers { param($Source, $Which, $Skip, $TargetCount)
+			@{ Ok = $true; Loaded = @($LoadedEmails | ForEach-Object { @{ Email = $_; Tag = '' } }); N = $LoadedEmails.Count; M = $LoadedEmails.Count;
+				SourceType = 'shared mailbox'; SourceName = 'Src'; Excluded = @{}; Orphan = 0; NotCopied = 0; NotChecked = 0; OneRight = 0 }
+		}
+		. $script:CopyBlock
+		return "$($pasteBox.Text)"
+	}
+	function LinesOf([string]$t) { @($t -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+	function CountAddr([string]$t, [string]$addr) { @(LinesOf $t | Where-Object { $_ -eq $addr }).Count }
+
+	# (a) box = only the pre-filled person; loaded = that same person + two new -> keep once, append new two, no confirm
+	$out = Run-Copy 'bob@contoso.com' 'bob@contoso.com' @('bob@contoso.com','jane@contoso.com','joe@contoso.com') $false
+	Assert ((CountAddr $out 'bob@contoso.com') -eq 1) "B1(a) the pre-filled person appears once (no duplicate)" "out=$out"
+	Assert ((LinesOf $out).Count -eq 3 -and $out -match 'jane@contoso.com' -and $out -match 'joe@contoso.com') "B1(a) the two new people are appended"
+	Assert ((IdxFirst $script:Log 'confirm ') -lt 0) "B1(a) no Replace/Add prompt was shown (silent merge)"
+
+	# (b) loaded = ONLY the pre-filled person -> box stays exactly the prefill, nothing appended, no confirm
+	$out = Run-Copy 'bob@contoso.com' 'bob@contoso.com' @('bob@contoso.com') $false
+	Assert ((LinesOf $out).Count -eq 1 -and (CountAddr $out 'bob@contoso.com') -eq 1) "B1(b) only the pre-filled person -> no change, no duplicate"
+	Assert ((IdxFirst $script:Log 'confirm ') -lt 0) "B1(b) no prompt"
+
+	# (c) box was EDITED (no longer the prefill) -> Replace/Add prompt; No (=add) appends
+	$out = Run-Copy "bob@contoso.com`r`nedited@contoso.com" 'bob@contoso.com' @('jane@contoso.com') $false
+	Assert ((IdxFirst $script:Log 'confirm ') -ge 0) "B1(c) an edited box falls back to the Replace/Add prompt"
+	Assert ($out -match 'edited@contoso.com' -and $out -match 'jane@contoso.com') "B1(c) No = add keeps what was typed and appends the loaded"
+
+	# (d) no prefill at all, box typed by hand -> prompt; Yes = replace
+	$out = Run-Copy 'typed@contoso.com' '' @('jane@contoso.com') $true
+	Assert ((IdxFirst $script:Log 'confirm ') -ge 0 -and (LinesOf $out).Count -eq 1 -and $out -match 'jane@contoso.com') "B1(d) no prefill -> prompt; Yes = replace"
 }
 finally {
 	Set-Location $start

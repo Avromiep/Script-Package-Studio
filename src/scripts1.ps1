@@ -652,12 +652,28 @@ function Add-GuestToUnifiedGroup([string]$GroupSmtp, [string]$GuestId) {
 	New-MgGroupMember -GroupId $gid -DirectoryObjectId $GuestId -ErrorAction Stop
 }
 
+# B1 pre-fill: carry the person typed in the main Member box into the Paste List's step 1. PURE (no WPF)
+# so the tests can drive it. Returns the trimmed text, or '' for null / empty / whitespace-only.
+function Get-PeoplePrefill([string]$Text) {
+	if ($null -eq $Text) { return '' }
+	$t = "$Text".Trim()
+	if (-not $t) { return '' }
+	return $t
+}
+# True when the people box STILL holds exactly the text we pre-filled (both trimmed, case-insensitive) -
+# i.e. the user hasn't typed, pasted, deleted or edited anything since. Drives the silent merge: when
+# true, Load keeps the pre-filled person and just appends the loaded people, no Replace/Add question.
+function Test-UntouchedPrefill([string]$BoxText, [string]$Prefill) {
+	if (-not $Prefill) { return $false }
+	return ("$BoxText".Trim() -eq "$Prefill".Trim())   # PowerShell -eq on strings is case-insensitive
+}
+
 # Universal paste-to-add/remove: paste people (top, live-extracted) + paste one or more
 # targets (bottom) that can be ANY mix of distribution lists, shared mailboxes, or Teams /
 # M365 groups. On Add/Remove All, each target's real type is detected (Get-RecipientCategory)
 # and the right cmdlet is used per target. $Action = 'add' | 'remove'. The CSV path is kept.
 function New-PasteMembersDialog {
-	param([string]$TargetPrefill = '', [string]$Action = 'add', [string]$TargetKind = '')
+	param([string]$TargetPrefill = '', [string]$Action = 'add', [string]$TargetKind = '', [string]$PeoplePrefill = '')
 	$isRemove = ($Action -eq 'remove')
 	$verb     = if ($isRemove) { 'Remove' } else { 'Add' }
 	$verbLow  = if ($isRemove) { 'remove' } else { 'add' }
@@ -781,6 +797,12 @@ $rightsBlock
 		$previewBox.Text = ($emails -join "`r`n")
 		$countText.Text = "$($emails.Count) people"
 	}.GetNewClosure())
+	# B1: pre-fill step 1 from the main Member box, the same way step 2 is pre-filled - AFTER the
+	# TextChanged handler is attached, so the people preview fills. $peoplePrefillText remembers the exact
+	# text we wrote (set only when applied); the Load handler below uses it for the silent merge.
+	$peoplePrefillText = ''
+	$pp = Get-PeoplePrefill $PeoplePrefill
+	if ($pp) { $pasteBox.Text = $pp; $peoplePrefillText = $pp }
 
 	# Live: filter the targets down the SAME way as the members box. If the pasted text has any
 	# email address(es), show JUST the emails, in the exact order they appear - so a messy blob with
@@ -840,10 +862,21 @@ $rightsBlock
 			# parenthetical has no "@", so Get-EmailsFromText still reads exactly the address from each line.
 			$lines = @($r.Loaded | ForEach-Object { if ($_.Tag) { "$($_.Email)    ($($_.Tag))" } else { $_.Email } })
 			$block = ($lines -join "`r`n")
-			if ("$($pasteBox.Text)".Trim()) {
-				# Replace vs add. Closing the question (= No) ADDS, never destroys what's already typed.
-				if (Confirm-YesNo 'People already in the list' 'Replace the people already in the list? Yes = replace, No = add to them.' '&#xF561;') { $pasteBox.Text = $block }
-				else { $pasteBox.Text = ("$($pasteBox.Text)".TrimEnd() + "`r`n" + $block) }
+			$boxNow = "$($pasteBox.Text)"
+			if ($boxNow.Trim()) {
+				if ($peoplePrefillText -and (Test-UntouchedPrefill $boxNow $peoplePrefillText)) {
+					# B1 silent merge: the box still holds ONLY the person we pre-filled, so don't ask. Keep
+					# them (once), then append just the loaded lines whose address isn't already pre-filled.
+					$reAddr = [regex]'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}'
+					$preAddrs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+					foreach ($mm in $reAddr.Matches($peoplePrefillText)) { [void]$preAddrs.Add($mm.Value) }
+					$extra = @($lines | Where-Object { $a = $reAddr.Match($_); -not ($a.Success -and $preAddrs.Contains($a.Value)) })
+					$pasteBox.Text = if ($extra.Count) { ($peoplePrefillText.TrimEnd() + "`r`n" + ($extra -join "`r`n")) } else { $peoplePrefillText }
+				} else {
+					# Replace vs add. Closing the question (= No) ADDS, never destroys what's already typed.
+					if (Confirm-YesNo 'People already in the list' 'Replace the people already in the list? Yes = replace, No = add to them.' '&#xF561;') { $pasteBox.Text = $block }
+					else { $pasteBox.Text = ($boxNow.TrimEnd() + "`r`n" + $block) }
+				}
 			} else { $pasteBox.Text = $block }
 			$copyState.Stamp = $t0
 
@@ -991,8 +1024,17 @@ $rightsBlock
 				$lines.Add("$target - skipped (not a mailbox, list, or group)")
 				$counts.targetsSkipped++
 				$pi += $members.Count; Set-LoopProgress $pi $ptot 12 95   # keep the bar accurate past a skipped target
+				# B2: show the skip on the per-target bar (full, with a plain label), then one pump.
+				try {
+					$tl = $script:UI.TargetLabel;    if ($tl) { $tl.Text = "Skipped $target (not a mailbox, list or group)" }
+					$td = $script:UI.TargetDetail;   if ($td) { $td.Text = '' }
+					$tpb = $script:UI.TargetProgress; if ($tpb) { $tpb.Value = 100; $tpb.Visibility = 'Visible' }
+					$pan = $script:UI.TargetPanel;   if ($pan) { $pan.Visibility = 'Visible' }
+				} catch {}
+				Update-UiNow
 				continue
 			}
+			$tPeople = $members.Count; $tS = Get-StepsPerPerson $cat; $tPairsDone = 0   # B2 per-target bar counters
 			$skipM  = [System.Collections.Generic.List[string]]::new()
 			$addedM = [System.Collections.Generic.List[string]]::new()
 			$noopM  = [System.Collections.Generic.List[string]]::new()
@@ -1011,6 +1053,8 @@ $rightsBlock
 					Set-LoopProgress $pi $ptot 12 95
 					$tp = Get-ThroughputText ($pi - 1) $ptot
 					Set-StatusDetail ("$pi of $ptot" + $(if ($tp) { " · $tp" } else { '' }))
+					# B2: set the per-target bar BEFORE Set-ItemStatus, so its one pump paints both bars.
+					Set-TargetProgress $target $typeName $tPeople $tS $tPairsDone 0
 					Set-ItemStatus "$verbNow ($pi of $ptot)"
 					$pairScreen += ($pairSw.ElapsedMilliseconds - $s0)
 					# Build this pair's steps (name + the blocking call). External pre-checks that decide a
@@ -1054,6 +1098,7 @@ $rightsBlock
 					# TRUTH of the steps - done only if something really changed and nothing failed.
 					$grant = [System.Collections.Generic.List[string]]::new()
 					$failN = ''; $failE = ''
+					$stepIdx = 0
 					foreach ($st in $steps) {
 						$c0 = $pairSw.ElapsedMilliseconds
 						$stepFailed = $false
@@ -1064,6 +1109,9 @@ $rightsBlock
 						}
 						finally { $pairParts.Add("$($st.Name) $($pairSw.ElapsedMilliseconds - $c0) ms") }
 						if ($stepFailed) { break }
+						# B2: a step finished and another remains in this pair - advance the per-target bar.
+						$stepIdx++
+						if ($stepIdx -lt $steps.Count) { Set-TargetProgress $target $typeName $tPeople $tS $tPairsDone $stepIdx; Update-UiNow $true }
 					}
 					if ($failN) {
 						$word = if ($isRemove) { 'removed' } else { 'granted' }
@@ -1086,7 +1134,11 @@ $rightsBlock
 				} finally {
 					try { Write-Host ("timing: pair $pi of $ptot | " + ((@($pairParts) + "screen $pairScreen ms") -join ' | ')) } catch {}
 				}
+				$tPairsDone++   # B2: this pair is finished (any unrun steps of a broken pair are counted here)
 			}
+			# B2: this target is finished - fill its bar and paint once.
+			Set-TargetProgress $target $typeName $tPeople $tS $tPeople 0
+			Update-UiNow
 			# Name the actual addresses under each target (not just counts) so it's clear WHAT
 			# was added/removed where. Indented one level under the target header.
 			$detail = @()
@@ -1101,15 +1153,15 @@ $rightsBlock
 		$result.Counts = $counts; $result.Lines = $lines; $result.AnyFailed = $anyFailed; $result.TargetCount = $targets.Count
 		Set-LoopProgress $ptot $ptot 12 95
 		$runFinished = $true
-		} finally { Unlock-ScriptWindow }   # every exit (swap return, throw, normal end) unlocks
+		} finally { Unlock-ScriptWindow; try { Clear-TargetProgress } catch {} }   # every exit (swap return, throw, normal end) unlocks + hides the per-target bar
 		if ($runFinished) { $win.Close() }
 	}.GetNewClosure())
 
 	return $win
 }
 function Show-PasteMembersDialog {
-	param([string]$TargetPrefill = '', [string]$Action = 'add', [string]$TargetKind = '')
-	$win = New-PasteMembersDialog -TargetPrefill $TargetPrefill -Action $Action -TargetKind $TargetKind
+	param([string]$TargetPrefill = '', [string]$Action = 'add', [string]$TargetKind = '', [string]$PeoplePrefill = '')
+	$win = New-PasteMembersDialog -TargetPrefill $TargetPrefill -Action $Action -TargetKind $TargetKind -PeoplePrefill $PeoplePrefill
 	[void]$win.ShowDialog()
 	$r = $win.Tag
 	if ($r -and $r.Lines) {
@@ -1958,7 +2010,7 @@ function Add-DistributionListMember {
 	$scriptForm8.FindName('ActionBtn').Add_Click({ OnAddMemberButtonClick })
 	$scriptForm8.FindName('OpenTemplateBtn').Add_Click({ OnOpenTemplateButtonClick })
 	$scriptForm8.FindName('BulkBtn').Add_Click({ OnAddBulkMembersButtonClick })
-	$scriptForm8.FindName('PasteBtn').Add_Click({ Show-PasteMembersDialog -TargetPrefill $groupInputBox.Text -TargetKind 'DistributionList' })
+	$scriptForm8.FindName('PasteBtn').Add_Click({ Show-PasteMembersDialog -TargetPrefill $groupInputBox.Text -TargetKind 'DistributionList' -PeoplePrefill $memberInputBox.Text })
 
 	Write-Host "Loaded ScriptForm8."
 	$progressBar1.Value = 0
@@ -2649,7 +2701,7 @@ function Add-MailboxMember {
 	$scriptForm1.FindName('SendAsBtn').Add_Click({ OnSendAsButtonClick })
 	$scriptForm1.FindName('OpenTemplateBtn').Add_Click({ OnOpenTemplateButtonClick })
 	$bulkMembersButton.Add_Click({ OnBulkMembersButtonClick })
-	$scriptForm1.FindName('PasteBtn').Add_Click({ Show-PasteMembersDialog -TargetPrefill $mailboxInputBox.Text -Action $(if ($mailboxMemberMode -eq 0) { 'add' } else { 'remove' }) -TargetKind 'Mailbox' })
+	$scriptForm1.FindName('PasteBtn').Add_Click({ Show-PasteMembersDialog -TargetPrefill $mailboxInputBox.Text -Action $(if ($mailboxMemberMode -eq 0) { 'add' } else { 'remove' }) -TargetKind 'Mailbox' -PeoplePrefill $memberInputBox.Text })
 	$scriptForm1.FindName('CopyAccessBtn').Add_Click({ Invoke-CopyAccessDialog -Owner $scriptForm1 })
 
 	if ($mailboxMemberMode -eq 0) {
@@ -2783,7 +2835,7 @@ function Add-UnifiedGroupMember {
 	$scriptForm8.FindName('ActionBtn').Add_Click({ OnAddMemberButtonClick })
 	$scriptForm8.FindName('OpenTemplateBtn').Add_Click({ OnOpenTemplateButtonClick })
 	$scriptForm8.FindName('BulkBtn').Add_Click({ OnAddBulkMembersButtonClick })
-	$scriptForm8.FindName('PasteBtn').Add_Click({ Show-PasteMembersDialog -TargetPrefill $groupInputBox.Text -TargetKind 'UnifiedGroup' })
+	$scriptForm8.FindName('PasteBtn').Add_Click({ Show-PasteMembersDialog -TargetPrefill $groupInputBox.Text -TargetKind 'UnifiedGroup' -PeoplePrefill $memberInputBox.Text })
 
 	Write-Host "Loaded ScriptForm8."
 	$progressBar1.Value = 0

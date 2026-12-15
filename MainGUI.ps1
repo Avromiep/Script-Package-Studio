@@ -62,7 +62,7 @@ function Read-AppSettings {
 	foreach ($line in (Get-Content -LiteralPath $script:SettingsIniPath -ErrorAction Ignore)) {
 		if ($line -match '^\s*Theme\s*=\s*(Dark|Light)\s*$') { $script:Settings.theme = $Matches[1] }
 		elseif ($line -match '^\s*WinWidth\s*=\s*(\d+)\s*$') { $script:Settings.winWidth = [Math]::Max(470, [int]$Matches[1]) }
-		elseif ($line -match '^\s*WinHeight\s*=\s*(\d+)\s*$') { $script:Settings.winHeight = [Math]::Max(560, [int]$Matches[1]) }
+		elseif ($line -match '^\s*WinHeight\s*=\s*(\d+)\s*$') { $script:Settings.winHeight = [Math]::Max(590, [int]$Matches[1]) }
 		elseif ($line -match '^\s*WinMaximized\s*=\s*(0|1)\s*$') { $script:Settings.winMaximized = $Matches[1] -eq '1' }
 		elseif ($line -match '^\s*LogExpanded\s*=\s*(0|1)\s*$') { $script:Settings.logExpanded = $Matches[1] -eq '1' }
 		elseif ($line -match '^\s*BlurTenant\s*=\s*(0|1)\s*$') { $script:Settings.blurTenant = $Matches[1] -eq '1' }
@@ -162,7 +162,7 @@ $mainXaml = @"
 <Window
 	xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
 	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-	Title="Script-Package Studio $version" Width="560" Height="760" MinWidth="470" MinHeight="560"
+	Title="Script-Package Studio $version" Width="560" Height="760" MinWidth="470" MinHeight="590"
 	WindowStartupLocation="CenterScreen" Background="Transparent"
 	WindowStyle="SingleBorderWindow"
 	TextOptions.TextFormattingMode="Ideal" UseLayoutRounding="True">
@@ -178,7 +178,7 @@ $mainXaml = @"
 				<RowDefinition Height="50"/>
 				<RowDefinition Height="*"/>
 				<RowDefinition Height="Auto"/>
-				<RowDefinition Height="46"/>
+				<RowDefinition Height="76"/>
 			</Grid.RowDefinitions>
 
 			<!-- Title bar -->
@@ -215,7 +215,7 @@ $mainXaml = @"
 			</Border>
 
 			<!-- Content -->
-			<Grid Grid.Row="1" Margin="16">
+			<Grid Grid.Row="1" Margin="16" ClipToBounds="True">
 				<Grid.RowDefinitions>
 					<RowDefinition Height="Auto"/>
 					<RowDefinition Height="*"/>
@@ -358,13 +358,17 @@ $mainXaml = @"
 			</Border>
 
 			<!-- Status bar -->
-			<Border Grid.Row="3" Background="{DynamicResource PanelBrush}"
+			<Border Grid.Row="3" x:Name="StatusStrip" Background="{DynamicResource PanelBrush}"
 					BorderBrush="{DynamicResource StrokeSoftBrush}" BorderThickness="0,1,0,0">
 				<!-- Progress bar spans the FULL WIDTH along the bottom, UNDERNEATH the status text, so it can
-				     never overlap a long "<script> finished at ..." message no matter how long the text is. -->
+				     never overlap a long "<script> finished at ..." message no matter how long the text is.
+				     Reserved rows (never resize during a run): status line, the "Currently working on" target
+				     line, the per-target bar, then the overall bar. -->
 				<Grid>
 					<Grid.RowDefinitions>
 						<RowDefinition Height="*"/>
+						<RowDefinition Height="Auto"/>
+						<RowDefinition Height="Auto"/>
 						<RowDefinition Height="Auto"/>
 					</Grid.RowDefinitions>
 					<Grid Grid.Row="0" Margin="16,0" VerticalAlignment="Center">
@@ -384,10 +388,38 @@ $mainXaml = @"
 								   FontFamily="{DynamicResource UiFont}" FontSize="12" Foreground="{DynamicResource TextDimBrush}"
 								   VerticalAlignment="Center" TextWrapping="NoWrap"/>
 					</Grid>
+					<!-- Per-target line: which mailbox/list/group is being worked on now, and its step count.
+					     Hidden (never Collapsed) so the reserved height never changes during a run. -->
+					<Grid x:Name="TargetPanel" Grid.Row="1" Margin="16,0,16,2" Visibility="Hidden">
+						<Grid.ColumnDefinitions>
+							<ColumnDefinition Width="*"/>
+							<ColumnDefinition Width="Auto"/>
+						</Grid.ColumnDefinitions>
+						<TextBlock x:Name="TargetLabel" Grid.Column="0" Text=""
+								   FontFamily="{DynamicResource UiFont}" FontSize="12" Foreground="{DynamicResource TextDimBrush}"
+								   VerticalAlignment="Center" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+						<TextBlock x:Name="TargetDetail" Grid.Column="1" Text=""
+								   FontFamily="{DynamicResource UiFont}" FontSize="12" Foreground="{DynamicResource TextDimBrush}"
+								   Margin="10,0,0,0" VerticalAlignment="Center" TextWrapping="NoWrap"/>
+					</Grid>
+					<!-- Per-target progress bar: same colours as the overall bar, no shimmer; hidden when idle. -->
+					<ProgressBar x:Name="TargetProgress" Grid.Row="2" Height="4" Maximum="100"
+							 Margin="14,0,14,4" HorizontalAlignment="Stretch" VerticalAlignment="Bottom"
+							 Background="{DynamicResource StrokeSoftBrush}" Foreground="{DynamicResource AccentBrush}" BorderThickness="0" Visibility="Hidden">
+						<ProgressBar.Template>
+							<ControlTemplate TargetType="{x:Type ProgressBar}">
+								<Grid>
+									<Border CornerRadius="2" Background="{TemplateBinding Background}"/>
+									<Border x:Name="PART_Track"/>
+									<Border x:Name="PART_Indicator" HorizontalAlignment="Left" CornerRadius="2" Background="{TemplateBinding Foreground}"/>
+								</Grid>
+							</ControlTemplate>
+						</ProgressBar.Template>
+					</ProgressBar>
 					<!-- Progress bar: determinate blue fill (real progress) with a soft shimmer that moves WITHIN
 					     the filled portion (clipped to it, so it grows with the fill) - the common animated-
 					     progress look. Custom template puts the shimmer inside PART_Indicator. -->
-					<ProgressBar x:Name="MainProgress" Grid.Row="1" Height="4" Maximum="100"
+					<ProgressBar x:Name="MainProgress" Grid.Row="3" Height="4" Maximum="100"
 							 Margin="14,0,14,6" HorizontalAlignment="Stretch" VerticalAlignment="Bottom"
 							 Background="{DynamicResource StrokeSoftBrush}" Foreground="{DynamicResource AccentBrush}" BorderThickness="0">
 						<ProgressBar.Template>
@@ -427,7 +459,8 @@ foreach ($n in @('RootBorder','Root','TitleIcon','SettingsBtn','ThemeBtn','Theme
 		'SignDot','SignStatusText','TenantCombo','BlurTenantBtn','BlurIcon','ForgetTenantBtn','ConnectBtn','ConnectedGroup','DisconnectBtn',
 		'ScriptCountText','SearchBox','SearchHint','SearchClearBtn','CatChipRow','ScriptList','EmptyState','RunBtn',
 		'LogToggleBtn','LogToggleIcon','LogCountText','LogCopyBtn','LogClearBtn','LogList',
-		'StatusDot','StatusText','StatusDetail','SearchStatusPanel','SearchStatusIcon','SearchStatusLabel','SearchStatusBar','SearchStatusBarTT','MainProgress')) {
+		'StatusDot','StatusText','StatusDetail','SearchStatusPanel','SearchStatusIcon','SearchStatusLabel','SearchStatusBar','SearchStatusBarTT','MainProgress',
+			'StatusStrip','TargetPanel','TargetLabel','TargetDetail','TargetProgress')) {
 	$el = $script:Window.FindName($n)
 	if (-not $el) { throw "XAML element '$n' not found" }
 	$script:UI[$n] = $el
@@ -516,6 +549,7 @@ $progressBar1 | Add-Member -MemberType ScriptProperty -Name Value `
 				$script:ProgTarget = 0                      # reset the self-advancing loop ticker
 				$script:TpStart = $null; $script:TpCount = 0  # reset the throughput clock
 				try { $script:UI.StatusDetail.Text = '' } catch {}   # clear the right-side progress detail
+				try { Clear-TargetProgress } catch {}                # hide the per-target bar when idle
 				$pb.BeginAnimation([System.Windows.Controls.Primitives.RangeBase]::ValueProperty, $null)
 				$pb.Value = 0
 			} else {
@@ -642,6 +676,41 @@ function Set-ItemStatus([string]$Text) {
 }
 function Set-StatusDetail([string]$Text) {
 	try { $script:UI.StatusDetail.Text = $Text } catch {}
+}
+# --- Per-target progress (B2) ---------------------------------------------------------------------
+# A SECOND bar in the status strip showing how far the CURRENT target (mailbox / list / group) is
+# through its people. Get-TargetProgress is pure math (tested directly); the setters are null-checked,
+# wrapped in try/catch so they can never throw into a run, and NEVER log the target name.
+#   People = people on this target; S = steps per person (mailbox 2 = Full Access + Send As, else 1);
+#   PairsDone = people fully finished; StepsInPair = steps done within the person in progress.
+function Get-StepsPerPerson([string]$Category) { if ($Category -eq 'Mailbox') { return 2 } else { return 1 } }
+function Get-TargetProgress([int]$People, [int]$S, [int]$PairsDone, [int]$StepsInPair) {
+	$total = $People * $S
+	$inPair = if ($StepsInPair -gt $S) { $S } else { $StepsInPair }
+	$done = ($PairsDone * $S) + $inPair
+	if ($done -gt $total) { $done = $total }
+	if ($done -lt 0) { $done = 0 }
+	# Floor, NOT [int] rounding: 2 of 3 must read 66, not 67. 100 only when every step is done.
+	$pct = if ($total -le 0) { 0 } else { [int][Math]::Floor(100.0 * $done / $total) }
+	if ($pct -gt 100) { $pct = 100 }
+	return @{ Done = $done; Total = $total; Percent = $pct }
+}
+function Set-TargetProgress([string]$Target, [string]$TypeName, [int]$People, [int]$S, [int]$PairsDone, [int]$StepsInPair) {
+	try {
+		$p = Get-TargetProgress $People $S $PairsDone $StepsInPair
+		$tl = $script:UI.TargetLabel;    if ($tl) { $tl.Text = "Currently working on: $Target ($TypeName)" }
+		$td = $script:UI.TargetDetail;   if ($td) { $td.Text = "$($p.Done) of $($p.Total) steps" }
+		$tp = $script:UI.TargetProgress; if ($tp) { $tp.Value = $p.Percent; $tp.Visibility = 'Visible' }
+		$pan = $script:UI.TargetPanel;   if ($pan) { $pan.Visibility = 'Visible' }
+	} catch {}
+}
+function Clear-TargetProgress {
+	try {
+		$pan = $script:UI.TargetPanel;   if ($pan) { $pan.Visibility = 'Hidden' }
+		$tp = $script:UI.TargetProgress; if ($tp) { $tp.Value = 0; $tp.Visibility = 'Hidden' }
+		$tl = $script:UI.TargetLabel;    if ($tl) { $tl.Text = '' }
+		$td = $script:UI.TargetDetail;   if ($td) { $td.Text = '' }
+	} catch {}
 }
 # Show the FINISHED state (full bar + a plain-words summary) BEFORE a script opens its result popup, so
 # the screen never still reads "Checking..." behind the dialog. Callers reset the bar to 0 after the popup.
@@ -1406,11 +1475,11 @@ $script:ScriptHelp = @{
 	'Add-AuthenticationPhoneMethod' = @{ What = 'Adds a phone number to someone''s account for two-step verification (2FA) - the code they get by text or call when signing in. You can also see and remove the 2FA methods they already have.'; Steps = @('Type the person''s email, then their phone number. For US/Canada just type the 10 digits - the +1 and flag fill in for you. For another country, type its code (like +44) and it hops up next to the flag. Either way, you can also type or paste the full number with the code, like +1 8585555555, and it works too.'; 'Pick Mobile (their main number) or Alternate mobile (a second one), then click Add Phone Number.'; 'When you enter their address, the 2FA methods they already have load automatically (an amber banner marks them as current); Show current re-lists them, and Remove a 2FA method lets you delete one - handy if they lost a phone or security key.'); Tip = 'To add many at once: click Open Template, fill in the spreadsheet, save it, then click Add Phone Numbers.' }
 	'Add-AutoReply' = @{ What = 'Turns on an automatic ''out of office'' reply for a mailbox.'; Steps = @('Type the mailbox''s email address.'; 'Write the message. Internal is for coworkers, External is for outside senders - leave Match Replies ticked to use the same text for both.'; 'Optionally tick Use Start and End Date to schedule it, then click Confirm.'; 'The reply already on the mailbox loads automatically once you enter the address (an amber banner marks it as the current one); edit it to replace it, or use Clear preview to start fresh.'); Tip = '' }
 	'Add-Contacts' = @{ What = 'Adds outside people to Microsoft 365 - either as an address-book contact, or as a guest you invite.'; Steps = @('Pick Add contact (an address-book entry only - emails no one, name optional) or Invite guest (emails them an invitation and creates a guest they can be given access with).'; 'Type the email (and a name if you like), then click the button - or Open Template to do many at once.'); Tip = 'Use Invite guest when the person needs ACCESS (Teams / Microsoft 365 group, SharePoint, an app); use Add contact when you only want them in the address book / on a distribution list.' }
-	'Add-DistributionListMember' = @{ What = 'Adds people to a distribution list - one email address that forwards to a whole group of people.'; Steps = @('Type the list''s email, then the person to add (start typing a name and pick them from the list).'; 'Click Add Member. To add lots of people, click Paste List and paste their names or emails.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'); Tip = '' }
+	'Add-DistributionListMember' = @{ What = 'Adds people to a distribution list - one email address that forwards to a whole group of people.'; Steps = @('Type the list''s email, then the person to add (start typing a name and pick them from the list).'; 'Click Add Member. To add lots of people, click Paste List and paste their names or emails.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress and a second bar for the mailbox, list or group it is working on.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'); Tip = '' }
 	'Add-EmailAlias' = @{ What = 'Gives a mailbox extra email addresses (aliases). Mail sent to any of them lands in the same inbox.'; Steps = @('Type the mailbox, then the alias address you want to add, and click Add Alias.'; 'To make a batch of numbered aliases, tick Create Incremental Aliases and set how many.'); Tip = 'Numbered aliases start at 1. Example: alias ''sales'' with the number 60 creates sales1@..., sales2@... up to sales60@... - that is 60 addresses in total. So just type how many you want (60 gives 60).' }
-	'Add-MailboxMember' = @{ What = 'Gives someone access to another person''s mailbox - Full Access (open and manage it), Send As (send as that mailbox), or Send on Behalf.'; Steps = @('Type the person getting access, then the mailbox. Click a permission button (Full Access, Send As, Send on Behalf), or Add Member for Full Access plus Send As together.'; 'Use Paste List to grant access to many people at once.'; 'Copy access from a user... gives one person the same access as another - shared mailboxes, distribution lists and Teams / Microsoft 365 groups. Preview shows what will be copied before you apply it.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'); Tip = 'Copy access shows what a user has as a checklist you review before applying - personal mailboxes come unchecked so you never copy one by accident, while shared mailboxes, lists and groups are ticked by default.' }
+	'Add-MailboxMember' = @{ What = 'Gives someone access to another person''s mailbox - Full Access (open and manage it), Send As (send as that mailbox), or Send on Behalf.'; Steps = @('Type the person getting access, then the mailbox. Click a permission button (Full Access, Send As, Send on Behalf), or Add Member for Full Access plus Send As together.'; 'Use Paste List to grant access to many people at once.'; 'Copy access from a user... gives one person the same access as another - shared mailboxes, distribution lists and Teams / Microsoft 365 groups. Preview shows what will be copied before you apply it.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress and a second bar for the mailbox, list or group it is working on.'); Tip = 'Copy access shows what a user has as a checklist you review before applying - personal mailboxes come unchecked so you never copy one by accident, while shared mailboxes, lists and groups are ticked by default.' }
 	'Add-TrustedSender' = @{ What = 'Marks an email address or a whole domain as trusted for EVERY mailbox in the tenant, so their messages won''t land in junk.'; Steps = @('Type the address or domain - for example news@vendor.com, or just vendor.com for everything from them.'; 'Click Add. It updates every mailbox, so in a large tenant it can take a while.'); Tip = '' }
-	'Add-UnifiedGroupMember' = @{ What = 'Adds people to a Teams / Microsoft 365 group.'; Steps = @('Type the group, then the person to add. Click Add Member, or Paste List to add many at once.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'); Tip = '' }
+	'Add-UnifiedGroupMember' = @{ What = 'Adds people to a Teams / Microsoft 365 group.'; Steps = @('Type the group, then the person to add. Click Add Member, or Paste List to add many at once.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress and a second bar for the mailbox, list or group it is working on.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'); Tip = '' }
 	'Block-User' = @{ What = 'Quickly locks someone out: disables their Active Directory and Microsoft 365 sign-in, turns their mailbox into a shared one, resets the password to something random, removes their licenses and 2FA, and signs them out everywhere.'; Steps = @('Type their email and their AD username, and tick what to block (Email, AD).'; 'Optionally give other people access to the now-shared mailbox and set an auto-reply.'; 'Click Block.'); Tip = 'For a full offboarding of someone who has left, use Terminate-Disable-ADAndEmailAccounts instead. If Block AD is ticked, run it on the server. It stops before changing anything if this computer doesn''t have the Active Directory module.' }
 	'Clear-RecycleBin' = @{ What = 'Empties the Recycle Bin on this computer. On a shared or terminal server this empties everyone''s recycle bin.'; Steps = @('Run it. This cannot be undone, so be sure.'); Tip = '' }
 	'Convert-MailboxOrGroup' = @{ What = 'Converts between a Microsoft 365 group, a distribution list and a shared mailbox - four directions in all. Nothing is deleted: the old item is renamed with ''-old'' on its address and hidden from the address book.'; Steps = @('Pick what you''re converting From and what you want it converted To. Only the sensible targets for your choice are offered.'; 'Read the one-line summary and the "what stays / what''s lost" notes, then type the address (or switch to Bulk and use Open template or Paste list).'; 'Tick "Give the new item this email address" to hand the address over - you can edit the name the old item is renamed to - or untick to leave the old one as it is and give the new one a "-New" address. Then click Convert and confirm the warning.'); Tip = 'Nothing is deleted. When you move the address, the old Microsoft 365 group, distribution list or shared mailbox is kept, just renamed (to the name in "Rename the old item to", ending in -old by default) and hidden from the address book, so you can check the new item first.' }
@@ -1421,10 +1490,10 @@ $script:ScriptHelp = @{
 	'New-ADAccounts' = @{ What = 'Creates many Active Directory user accounts at once from a spreadsheet.'; Steps = @('Click Open Template, fill in one row per person, and save.'; 'Run it. Tick Preview only first to check the list without creating anything.'); Tip = '' }
 	'New-ADAndEmailAccounts' = @{ What = 'Creates Active Directory accounts AND their licensed Microsoft 365 mailboxes in bulk.'; Steps = @('Enter the email domain, pick a license, fill in the template, and run.'); Tip = 'Buy enough licenses first, or the new mailboxes won''t get one assigned.' }
 	'New-EmailAccounts' = @{ What = 'Creates licensed Microsoft 365 accounts in bulk (mailboxes only, no Active Directory).'; Steps = @('Click Open Template, fill it in, pick a license, and run. Buy the licenses first.'); Tip = '' }
-	'Remove-DistributionListMember' = @{ What = 'Removes people from a distribution list.'; Steps = @('Type the list and the person to remove, then click Remove Member. Paste List handles many at once.'); Tip = '' }
+	'Remove-DistributionListMember' = @{ What = 'Removes people from a distribution list.'; Steps = @('Type the list and the person to remove, then click Remove Member. Paste List handles many at once.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress and a second bar for the mailbox, list or group it is working on.'); Tip = '' }
 	'Remove-EmailAlias' = @{ What = 'Removes extra addresses (aliases) from a mailbox. The main address stays.'; Steps = @('Type the mailbox and the alias to remove, then click Remove. Bulk is available via the template.'; 'To remove a batch of numbered aliases, tick Remove Incremental Aliases and set how many - it deletes name1, name2, and so on up to that number.'); Tip = 'It also clears an old name0 if one exists (left over from before numbering started at 1), so nothing is left behind. Any alias that is not there is just skipped.' }
-	'Remove-MailboxMember' = @{ What = 'Takes away someone''s access to another mailbox - Full Access, Send As, or Send on Behalf.'; Steps = @('Type the person and the mailbox, pick the permission to remove, and run. Paste List handles many at once.'); Tip = '' }
-	'Remove-UnifiedGroupMember' = @{ What = 'Removes people from a Teams / Microsoft 365 group.'; Steps = @('Type the group and the person, then click Remove Member. Paste List handles many at once.'); Tip = '' }
+	'Remove-MailboxMember' = @{ What = 'Takes away someone''s access to another mailbox - Full Access, Send As, or Send on Behalf.'; Steps = @('Type the person and the mailbox, pick the permission to remove, and run. Paste List handles many at once.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress and a second bar for the mailbox, list or group it is working on.'); Tip = '' }
+	'Remove-UnifiedGroupMember' = @{ What = 'Removes people from a Teams / Microsoft 365 group.'; Steps = @('Type the group and the person, then click Remove Member. Paste List handles many at once.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress and a second bar for the mailbox, list or group it is working on.'); Tip = '' }
 	'Remove-UserFromAllGroups' = @{ What = 'Removes a person from all (or the ones you choose) of the tenant''s groups - distribution lists, Teams/M365 groups, and security groups. Handy when offboarding.'; Steps = @('Type the user, review the groups found, and remove them.'); Tip = '' }
 	'Reset-MFA' = @{ What = 'Clears a user''s two-step verification (2FA) methods so they set them up fresh next sign-in - for example after they lost their phone.'; Steps = @('Type the user and run. Bulk is available via the template.'); Tip = 'To remove just ONE method instead of all of them, use Add-AuthenticationPhoneMethod and its ''Remove a 2FA method'' button.' }
 	'Set-License' = @{ What = 'Assigns, removes, or swaps Microsoft 365 licenses for people.'; Steps = @('Type the user, pick the license and whether to add/remove/swap, and run. Bulk is available via the template.'); Tip = '' }
@@ -2138,6 +2207,22 @@ if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Logs'))) {
 $script:Window.Width = [double]$script:Settings.winWidth
 $script:Window.Height = [double]$script:Settings.winHeight
 if ($script:Settings.winMaximized) { $script:Window.WindowState = 'Maximized' }
+# B3: on a small screen (e.g. 1366x768, where the default 560x760 would push the bottom bar under the
+# taskbar) shrink + move the main window into the work area and lower the minimums to fit. Never when
+# maximized; skipped in screenshot/test runs so they stay deterministic.
+$script:Window.Add_SourceInitialized({
+	try {
+		if ($env:SP_SHOT -or $env:SP_TEST) { return }
+		if ($script:Window.WindowState -eq [System.Windows.WindowState]::Maximized) { return }
+		$wa = Get-SpsWorkArea $script:Window
+		$cl = [double]$script:Window.Left; if ([double]::IsNaN($cl)) { $cl = [double]$wa.Left + ([double]$wa.Width - [double]$script:Window.Width) / 2.0 }
+		$ct = [double]$script:Window.Top;  if ([double]::IsNaN($ct)) { $ct = [double]$wa.Top + ([double]$wa.Height - [double]$script:Window.Height) / 2.0 }
+		$fit = Get-SpsMainFit -Left $cl -Top $ct -W ([double]$script:Window.Width) -H ([double]$script:Window.Height) -MinW ([double]$script:Window.MinWidth) -MinH ([double]$script:Window.MinHeight) -Work $wa
+		$script:Window.MinWidth = $fit.MinW; $script:Window.MinHeight = $fit.MinH
+		$script:Window.Width = $fit.Width;   $script:Window.Height = $fit.Height
+		$script:Window.Left = $fit.Left;     $script:Window.Top = $fit.Top
+	} catch {}
+})
 Set-LogExpanded ([bool]$script:Settings.logExpanded)
 Set-TenantBlur ([bool]$script:Settings.blurTenant)
 Apply-Theme $script:Settings.theme

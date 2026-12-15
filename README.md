@@ -51,7 +51,9 @@ A modern WPF interface with dark and light themes (toggle in the title bar; your
 
 **Activity log:** Everything the scripts report is collected in the collapsible Activity drawer at the bottom (`Ctrl+L`), color-coded, with copy/clear buttons.
 
-**Status bar:** Shows progress for running tasks and what ran last. The progress bar shows how far along a task is, with a moving shimmer so you can tell it's still working.
+**Status bar:** Shows progress for running tasks and what ran last. The progress bar shows how far along a task is, with a moving shimmer so you can tell it's still working. While a bulk Paste List runs it also shows a second bar for the shared mailbox, distribution list or Microsoft 365 group it is working on right now.
+
+**Dialogs:** Dialogs open clear of the progress bar at the bottom of the main window; one that is too tall for the screen scrolls.
 
 **Updating:** Updates are built into **Settings** (the gear icon) - it checks for a newer release, installs it, and offers to relaunch. (There's no separate "update" script.)
 

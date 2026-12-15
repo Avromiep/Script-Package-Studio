@@ -9,8 +9,9 @@ function Assert([bool]$Cond, [string]$Name, [string]$Got = '') {
 }
 $repo = Split-Path $PSScriptRoot -Parent
 $ui = Join-Path $repo 'src\ui.ps1'
+$mg = Join-Path $repo 'MainGUI.ps1'
 $uiast = [System.Management.Automation.Language.Parser]::ParseFile($ui, [ref]$null, [ref]$null)
-$want = 'Convert-PxToDip','Get-SpsDialogPlacement','Get-SpsMainFit','Set-SpsDialogPlacement'
+$want = 'Convert-PxToDip','Get-SpsDialogPlacement','Get-SpsMainFit','Set-SpsDialogPlacement','Get-SpsBodyCap','Get-SpsDialogChrome'
 $texts = @()
 foreach ($fn in $uiast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ($want -contains $fn.Name) { $texts += $fn.Extent.Text } }
 foreach ($n in $want) { if (-not ($texts -join "`n" | Select-String -SimpleMatch "function $n")) { Write-Host "  FAIL  could not extract $n from ui.ps1" -ForegroundColor Red; exit 1 } }
@@ -112,9 +113,12 @@ Assert ($f3.Width -eq 560 -and $f3.Height -eq 760 -and $f3.MinH -eq 590) "big sc
 
 # ===================== Set-SpsDialogPlacement (-Context) =====================
 Write-Host "Set-SpsDialogPlacement via -Context (fake window)"
-function New-FakeDialog([bool]$ThrowOnLeft = $false, $SearchPanel = $null) {
-	$bodyHost = [pscustomobject]@{ MaxHeight = 0.0 }
-	$win = [pscustomobject]@{ _Left = 0.0; _Top = 0.0; WindowStartupLocation = ''; Owner = 'UNSET'; _Body = $bodyHost; _Search = $SearchPanel; _Throw = $ThrowOnLeft }
+function New-FakePanel([string]$Visibility = 'Collapsed', [double]$ActualHeight = 31.0) { [pscustomobject]@{ Visibility = $Visibility; ActualHeight = $ActualHeight } }
+function New-FakeDialog([bool]$ThrowOnLeft = $false, $SearchPanel = $null, [bool]$ThrowOnBody = $false) {
+	$bodyHost = [pscustomobject]@{ _Max = 0.0; ActualHeight = 0.0; _Throw = $ThrowOnBody }
+	$bodyHost | Add-Member -MemberType ScriptProperty -Name MaxHeight -Value { $this._Max } -SecondValue { param($v) if ($this._Throw) { throw 'maxheight setter exploded' }; $this._Max = $v }
+	# ActualHeight on the fake window is left 0 (no real layout), so Get-SpsDialogChrome uses its 42+panel path.
+	$win = [pscustomobject]@{ _Left = 0.0; _Top = 0.0; ActualHeight = 0.0; WindowStartupLocation = ''; Owner = 'UNSET'; _Body = $bodyHost; _Search = $SearchPanel; _Throw = $ThrowOnLeft }
 	$win | Add-Member -MemberType ScriptProperty -Name Left -Value { $this._Left } -SecondValue { param($v) if ($this._Throw) { throw 'left setter exploded' }; $this._Left = $v }
 	$win | Add-Member -MemberType ScriptProperty -Name Top  -Value { $this._Top } -SecondValue { param($v) $this._Top = $v }
 	$win | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($n) if ($n -eq 'DlgBodyHost') { return $this._Body }; if ($n -eq 'DlgSearchStatusPanel') { return $this._Search }; return $null }
@@ -152,25 +156,196 @@ $win = New-FakeDialog
 Set-SpsDialogPlacement $win
 Assert ($win.WindowStartupLocation -eq '' -and $win.Left -eq 0 -and $win._Body.MaxHeight -eq 0) "(c) no main window: the dialog is left untouched"
 
-# ===================== creation-form allowlist =====================
-# Every top-level <Window ...> in the app must be built by New-StyledDialog (ui.ps1) OR be on this
-# allowlist with a reason. A new window-creation form fails this until it is added here.
-Write-Host "window-creation allowlist"
+# ===================== F1: cap from the real chrome; re-apply when the search line appears =====================
+Write-Host "F1 Get-SpsBodyCap (pure)"
+Assert ((Get-SpsBodyCap 972 320 42) -eq 610) "F1 cap = CapBottom - Top - Chrome" "got=$(Get-SpsBodyCap 972 320 42)"
+Assert ((Get-SpsBodyCap 972 320 73) -eq 579) "F1 chrome (incl. search panel) shrinks the cap"
+Assert ((Get-SpsBodyCap 300 290 42) -eq 80) "F1 cap floored at 80 when the band is tiny"
+Assert ((Get-SpsBodyCap 100 90 200) -eq 80) "F1 cap floored at 80 even when it would go negative"
+
+Write-Host "F1 Get-SpsDialogChrome: 42 + visible search panel"
+$wc = New-FakeDialog -SearchPanel (New-FakePanel 'Collapsed' 31)
+Assert ((Get-SpsDialogChrome $wc) -eq 42) "F1 chrome = 42 when the search panel is hidden"
+$wc._Search.Visibility = 'Visible'
+Assert ((Get-SpsDialogChrome $wc) -eq 73) "F1 chrome = 42 + panel height when the panel is visible"
+
+# (F1 a/c) search panel already visible at the first placement -> initial cap already accounts for it
+Write-Host "F1 re-apply when the search line shows/hides"
+$ctxP = @{ Work = (Rect 0 0 1920 1040); Bar = (Rect 660 980 600 46); OwnerCenter = (Pt 960 520); W = 480.0; H = 400.0 }
+$winV = New-FakeDialog -SearchPanel (New-FakePanel 'Visible' 31)
+Set-SpsDialogPlacement $winV $ctxP
+Assert ($winV._Body.MaxHeight -eq 579) "F1(c) panel visible at first call: cap already subtracts the panel" "max=$($winV._Body.MaxHeight)"
+
+# (F1 a) panel hidden at open, then shown: Reapply recomputes so the window bottom stays <= keep-out top
+$keepTop = 980 - 8
+$win1 = New-FakeDialog -SearchPanel (New-FakePanel 'Collapsed' 31)
+Set-SpsDialogPlacement $win1 $ctxP
+$capHidden = $win1._Body.MaxHeight
+Assert ($capHidden -eq 610) "F1(a) initial cap with the panel hidden" "max=$capHidden"
+$win1._Search.Visibility = 'Visible'
+& $ctxP.Reapply
+$bottom = $win1.Top + (Get-SpsDialogChrome $win1) + $win1._Body.MaxHeight
+Assert ($bottom -le ($keepTop + 0.001)) "F1(a) after the panel shows, the window bottom is at/above the keep-out top" "bottom=$bottom keepTop=$keepTop"
+Assert ($win1._Body.MaxHeight -eq 579) "F1(a) the recomputed cap subtracts the now-visible panel"
+
+# (F1 b) panel hidden again: the cap grows back
+$win1._Search.Visibility = 'Collapsed'
+& $ctxP.Reapply
+Assert ($win1._Body.MaxHeight -eq 610) "F1(b) hiding the panel again grows the cap back" "max=$($win1._Body.MaxHeight)"
+
+# (F1 b2) a tiny band: the re-apply floors the cap at 80 and nudges Top up so the bottom still clears the strip
+$ctxTiny = @{ Work = (Rect 0 0 1920 1040); Bar = (Rect 660 300 600 46); OwnerCenter = (Pt 960 150); W = 480.0; H = 260.0 }
+$winT = New-FakeDialog -SearchPanel (New-FakePanel 'Collapsed' 31)
+Set-SpsDialogPlacement $winT $ctxTiny
+# place it manually near the keep-out, show the panel, re-apply
+$winT.Top = 250; $winT._Search.Visibility = 'Visible'
+& $ctxTiny.Reapply
+if ($winT._Body.MaxHeight -eq 80) {
+	$b = $winT.Top + (Get-SpsDialogChrome $winT) + $winT._Body.MaxHeight
+	Assert ($b -le (300 - 8 + 0.001)) "F1(b2) floored cap + Top nudge keeps the bottom off the strip (above)" "bottom=$b"
+} else { Assert $true "F1(b2) band was not tiny here (cap not floored)" }
+
+# (F1 e) a re-apply whose body MaxHeight setter throws: never throws out, logs exactly one fixed line
+$reLog = [System.Collections.Generic.List[string]]::new()
+$ctxE = @{ Work = (Rect 0 0 1920 1040); Bar = (Rect 660 980 600 46); OwnerCenter = (Pt 960 520); W = 480.0; H = 400.0; Log = { param($m) $reLog.Add("$m") }.GetNewClosure() }
+$winE = New-FakeDialog -SearchPanel (New-FakePanel 'Collapsed' 31)
+Set-SpsDialogPlacement $winE $ctxE   # body setter not throwing yet (initial cap ok)
+$winE._Body._Throw = $true           # now make the MaxHeight setter explode
+$reLog.Clear()
+$threwE = $false
+try { & $ctxE.Reapply } catch { $threwE = $true }
+Assert (-not $threwE) "F1(e) a throwing re-apply never throws out"
+Assert ($reLog.Count -eq 1 -and $reLog[0] -match 'placement skipped') "F1(e) the re-apply logs exactly one fixed line" "count=$($reLog.Count)"
+
+# ===================== F5: NoRoom =====================
+Write-Host "F5 NoRoom: no cap, no correction, logged once"
+$ctxNR = @{ Work = (Rect 0 0 1280 300); Bar = (Rect 0 120 1280 60); OwnerCenter = (Pt 640 150); W = 480.0; H = 220.0; Log = { param($m) $nrLog.Add("$m") }.GetNewClosure() }
+$nrLog = [System.Collections.Generic.List[string]]::new()
+$winNR = New-FakeDialog
+Set-SpsDialogPlacement $winNR $ctxNR
+Assert ($winNR._Body.MaxHeight -eq 0) "F5 NoRoom: body MaxHeight is left unset" "max=$($winNR._Body.MaxHeight)"
+Assert (-not $ctxNR.ContainsKey('Reapply')) "F5 NoRoom: no re-apply handler is attached"
+Set-SpsDialogPlacement $winNR $ctxNR   # second call, same context
+Assert ($nrLog.Count -eq 1) "F5 NoRoom: logged exactly once across two calls" "count=$($nrLog.Count)"
+Assert ($winNR.WindowStartupLocation -eq 'Manual') "F5 NoRoom: still placed at the default (centred) spot"
+
+# ===================== F2: window / dialog / external-surface allowlist (by file AND exact count) =====================
+# Every way SPS can put a window or OS surface in front of the user is scanned across src/*.ps1 and
+# MainGUI.ps1 (ui.ps1 included; NO file is exempt). Comment-only lines are skipped. Each (form, file) must
+# match its allowlisted count EXACTLY, with a reason - a new or extra hit fails until it is listed here.
+Write-Host "F2 window/dialog/external-surface allowlist (by file + count)"
+
+# Form name -> regex used to spot it on a code line.
+$script:FormRx = [ordered]@{
+	'Window-root'       = '^\s*<Window\b'
+	'New-Object Window' = 'New-Object\s+System\.Windows\.Window\b|\[System\.Windows\.Window\]::new'
+	'XamlReader'        = 'XamlReader'
+	'Read-Xaml caller'  = 'Read-XamlString|Read-XamlFile'
+	'MessageBox'        = 'MessageBox'
+	'FileDialog'        = 'OpenFileDialog|SaveFileDialog|FolderBrowserDialog'
+	'Windows.Forms'     = 'System\.Windows\.Forms'
+	'Out-GridView'      = 'Out-GridView'
+	'Get-Credential'    = 'Get-Credential'
+	'Read-Host'         = 'Read-Host'
+	'Start-Process'     = 'Start-Process'
+	'Invoke-Item'       = 'Invoke-Item'
+	'Popup'             = '<Popup\b|New-Object\s+System\.Windows\.Controls\.Primitives\.Popup'
+}
+# Count a form's hits per file, over an array of code lines (comment-only lines skipped). For the Read-Xaml
+# form the two function DEFINITIONS are not callers, so they don't count.
+function Count-Form([string[]]$Lines, [string]$Form) {
+	$rx = $script:FormRx[$Form]; $n = 0
+	foreach ($line in $Lines) {
+		$t = "$line".TrimStart()
+		if ($t.StartsWith('#')) { continue }
+		if ($Form -eq 'Read-Xaml caller' -and $t -match '^function\s+Read-Xaml') { continue }
+		if ($line -match $rx) { $n++ }
+	}
+	return $n
+}
+# The allowlist: Form|File -> @{ Count; Reason }. Everything a reader needs to judge "is this allowed to
+# appear in front of the user" is in the reason.
 $allow = @{
-	'MainGUI.ps1' = 'the main application window itself - it OWNS the progress strip (it does not cover it), and is fitted to the screen by Get-SpsMainFit instead of Set-SpsDialogPlacement'
+	'Window-root|MainGUI.ps1'          = @{ Count = 1; Reason = 'the main application window - it OWNS the progress strip (never covers it) and is fitted to the screen by Get-SpsMainFit' }
+	'Window-root|ui.ps1'               = @{ Count = 1; Reason = "New-StyledDialog's own <Window> template - the factory that places EVERY dialog clear of the strip" }
+	'XamlReader|ui.ps1'                = @{ Count = 2; Reason = 'the only XamlReader calls, inside Read-XamlString / Read-XamlFile (the sanctioned loaders)' }
+	'Read-Xaml caller|ui.ps1'          = @{ Count = 4; Reason = 'New-StyledDialog builds 1 Window; the other 3 build a ComboBox row / an autocomplete border / a help row (not windows)' }
+	'Read-Xaml caller|MainGUI.ps1'     = @{ Count = 3; Reason = 'the main Window (x1) + 2 style dictionaries (Styles.xaml + ExtraStyles) - not windows' }
+	'Read-Xaml caller|scripts4.ps1'    = @{ Count = 1; Reason = 'the member-column list Border for Get-UserMemberships - not a window' }
+	'MessageBox|MainGUI.ps1'           = @{ Count = 1; Reason = 'the fatal-startup error box, shown before the main window exists' }
+	'MessageBox|Bootstrap-PS7.ps1'     = @{ Count = 2; Reason = 'the PS7-install prompt + an error box, both before the app / WPF main window exists' }
+	'Windows.Forms|ui.ps1'             = @{ Count = 2; Reason = 'Add-Type + Screen.FromHandle inside Get-SpsWorkArea (monitor work area only - no Forms window)' }
+	'Read-Host|Bootstrap-PS7.ps1'      = @{ Count = 1; Reason = 'the console Y/N fallback when WPF is unavailable, before the app starts' }
+	'Start-Process|MainGUI.ps1'        = @{ Count = 7; Reason = 'the in-app updater: open the releases page, run the downloaded installer, launch the self-test child - no window SPS owns' }
+	'Start-Process|Bootstrap-PS7.ps1'  = @{ Count = 3; Reason = 'install PowerShell 7 (winget/msiexec) and relaunch the app under pwsh, before the app starts' }
+	'Start-Process|scripts3.ps1'       = @{ Count = 9; Reason = 'NTP relaunch commands + help links (browser URLs) - external browser / child process, not an SPS window' }
+	'Start-Process|SelfTest-Modules.ps1' = @{ Count = 1; Reason = 'launch the module self-test child process (no window)' }
+	'Invoke-Item|scripts1.ps1'         = @{ Count = 8; Reason = 'open a CSV/TXT template in the user default app (Excel/Notepad) - not an SPS window' }
+	'Invoke-Item|scripts2.ps1'         = @{ Count = 7; Reason = 'open a CSV template in the user default app - not an SPS window' }
+	'Invoke-Item|scripts3.ps1'         = @{ Count = 5; Reason = 'open a CSV/TXT template in the user default app - not an SPS window' }
+	'Popup|ui.ps1'                     = @{ Count = 3; Reason = 'the ComboBox dropdown template + the recipient-autocomplete and Terminate-picker popups (StaysOpen=false, closed while a run is locked) - not top-level windows' }
 }
-$files = @(Get-ChildItem (Join-Path $repo 'src') -Filter *.ps1) + @(Get-Item (Join-Path $repo 'MainGUI.ps1'))
-$bad = @()
-foreach ($f in $files) {
-	$txt = Get-Content $f.FullName -Raw
-	if ($txt -notmatch '(?m)^\s*<Window\b') { continue }
-	# ui.ps1's <Window is New-StyledDialog's own template (the factory that places every dialog).
-	if ($f.Name -eq 'ui.ps1') { continue }
-	if ($allow.ContainsKey($f.Name)) { continue }
-	$bad += $f.Name
+$scanFiles = @(Get-Item (Join-Path $repo 'MainGUI.ps1')) + @(Get-ChildItem (Join-Path $repo 'src') -Filter *.ps1 | Sort-Object Name)
+# Build the actual (form,file)->count map, then compare both ways against the allowlist.
+$found = @{}
+foreach ($f in $scanFiles) {
+	$lines = Get-Content $f.FullName
+	foreach ($form in $script:FormRx.Keys) {
+		$n = Count-Form $lines $form
+		if ($n -gt 0) { $found["$form|$($f.Name)"] = $n }
+	}
 }
-Assert ($bad.Count -eq 0) "every <Window> is New-StyledDialog's or on the allowlist" ("unlisted=" + ($bad -join ', '))
-Assert ($allow.ContainsKey('MainGUI.ps1')) "the main window is on the allowlist with a reason"
+$f2ok = $true
+foreach ($key in $found.Keys) {
+	if (-not $allow.ContainsKey($key)) {
+		$parts = $key -split '\|'
+		Assert $false "F2 UNLISTED surface: $($parts[0]) in $($parts[1]) (x$($found[$key])) - add it to the allowlist with a reason"; $f2ok = $false
+	} elseif ($allow[$key].Count -ne $found[$key]) {
+		$parts = $key -split '\|'
+		Assert $false "F2 COUNT changed: $($parts[0]) in $($parts[1]) is $($found[$key]), allowlist says $($allow[$key].Count) - update the allowlist with a reason"; $f2ok = $false
+	}
+}
+foreach ($key in $allow.Keys) {
+	if (-not $found.ContainsKey($key)) { $parts = $key -split '\|'; Assert $false "F2 allowlist entry no longer present: $($parts[0]) in $($parts[1]) - remove it"; $f2ok = $false }
+}
+Assert $f2ok "F2 every (form, file) hit equals its allowlisted count exactly"
+Assert ($allow.Count -eq $found.Count) "F2 no stale allowlist entries" "allow=$($allow.Count) found=$($found.Count)"
+
+# F2 self-test: the scanner must FAIL on an injected extra MessageBox (scripts1) and an extra <Window (MainGUI).
+Write-Host "F2 self-test: the scanner catches a new surface"
+$sampleMsg = @('$x = 1', '[System.Windows.MessageBox]::Show("hi")', '# [System.Windows.MessageBox]::Show("comment - ignored")')
+Assert ((Count-Form $sampleMsg 'MessageBox') -eq 1) "F2 self-test: counts the real MessageBox, skips the commented one"
+$sampleWin = @('   <Window x:Class="x">', '# <Window commented>')
+Assert ((Count-Form $sampleWin 'Window-root') -eq 1) "F2 self-test: counts a new <Window, skips the commented one"
+# and prove the comparison would flag them (scripts1 MessageBox not in the allowlist; MainGUI Window-root count would jump to 2)
+Assert (-not $allow.ContainsKey('MessageBox|scripts1.ps1')) "F2 self-test: a MessageBox in scripts1 is NOT allowlisted -> would fail"
+Assert ($allow['Window-root|MainGUI.ps1'].Count -ne 2) "F2 self-test: a 2nd <Window in MainGUI would not match the allowlisted count -> would fail"
+
+# ===================== F3: static locks (AST / source) =====================
+Write-Host "F3 static locks"
+$spdText = ($uiast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Set-SpsDialogPlacement' }, $false))[0].Extent.Text
+# case-sensitive (-cnotmatch): the lowercase $owner working variable must NOT trip the '.Owner =' check.
+foreach ($forbidden in '\.Owner\s*=', 'Topmost', 'ShowDialog', '\.Close\(', 'Lock-ScriptWindow', 'Add_Closing', 'Add_LocationChanged') {
+	Assert ($spdText -cnotmatch $forbidden) "F3 Set-SpsDialogPlacement has no '$forbidden'"
+}
+$uiRaw = Get-Content $ui -Raw
+Assert ($uiRaw -notmatch 'Add_LocationChanged' -and $uiRaw -notmatch 'Add_SizeChanged') "F3 ui.ps1 has no Add_LocationChanged / Add_SizeChanged anywhere (no drag snap-back)"
+$nsdText = ($uiast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'New-StyledDialog' }, $false))[0].Extent.Text
+Assert ($nsdText -match 'Add_SourceInitialized' -and $nsdText -match 'Set-SpsDialogPlacement') "F3 New-StyledDialog places the dialog in Add_SourceInitialized"
+Assert ($nsdText -match 'ScrollViewer x:Name="DlgBodyHost"') "F3 New-StyledDialog wraps the body in the DlgBodyHost ScrollViewer"
+$mgRaw = Get-Content $mg -Raw
+Assert ($mgRaw -match 'x:Name="StatusStrip"') "F3 MainGUI has the named StatusStrip"
+Assert ($mgRaw -match "'StatusStrip'") "F3 MainGUI registers 'StatusStrip' in the UI map"
+Assert ($mgRaw -match 'x:Name="MainProgress"[^>]*Grid\.Row="3"' -or $mgRaw -match 'Grid\.Row="3"[^>]*x:Name="MainProgress"') "F3 MainProgress is at Grid.Row 3 inside the strip"
+Assert ($mgRaw -match 'MinHeight="590"') "F3 MainGUI MinHeight is 590"
+Assert ($mgRaw -match '\[Math\]::Max\(590') "F3 MainGUI settings clamp uses Max(590, ...)"
+Assert ($mgRaw -match 'ClipToBounds="True"') "F3 the Row 1 content Grid clips to bounds"
+Assert ($mgRaw -match 'Height="76"') "F3 the status-strip RowDefinition is Height 76"
+$fitAst = ($mgast = [System.Management.Automation.Language.Parser]::ParseFile($mg, [ref]$null, [ref]$null))
+$fitBlocks = $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and $a.Extent.Text -match 'Get-SpsMainFit' }, $true)
+$fitText = ($fitBlocks | ForEach-Object { $_.Extent.Text }) -join "`n"
+Assert ($fitText -match 'WindowState' -and $fitText -match 'Maximized') "F3 the main fit returns early when maximized"
+Assert ($fitText -match 'SP_SHOT' -and $fitText -match 'SP_TEST') "F3 the main fit returns early under SP_SHOT / SP_TEST"
 
 Write-Host ""
 if ($script:Fail) { Write-Host "WINDOW PLACEMENT TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }

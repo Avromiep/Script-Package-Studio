@@ -880,7 +880,7 @@ $rightsBlock
 			} else { $pasteBox.Text = $block }
 			$copyState.Stamp = $t0
 
-			# Review note + the "Not copied" breakdown, grouped by reason. No names go to the console.
+			# Review note + the "Not loaded" breakdown, grouped by reason. No names go to the console.
 			$reasonBits = @()
 			foreach ($k in $r.Excluded.Keys) { $reasonBits += "$($r.Excluded[$k].Count) $k" }
 			if ([int]$r.Orphan -gt 0) { $reasonBits += "$($r.Orphan) a system or unresolved entry" }

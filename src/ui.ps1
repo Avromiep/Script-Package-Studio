@@ -192,7 +192,7 @@ function New-StyledDialog {
 				</Grid>
 			</Border>
 			<Grid Grid.Row="2">
-				<ScrollViewer x:Name="DlgBodyHost" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+				<ScrollViewer x:Name="DlgBodyHost" Focusable="False" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
 $BodyXaml
 				</ScrollViewer>
 			</Grid>
@@ -312,6 +312,27 @@ function Get-SpsWorkArea($Main) {
 		return @{ Left = [double]$wa.Left; Top = [double]$wa.Top; Width = [double]$wa.Width; Height = [double]$wa.Height }
 	}
 }
+# PURE: the body MaxHeight that keeps the window bottom at/above CapBottom. Floored at 80 so a tiny band
+# still leaves a usable (scrolling) body. Tested directly.
+function Get-SpsBodyCap([double]$CapBottom, [double]$Top, [double]$Chrome) {
+	$m = $CapBottom - $Top - $Chrome
+	if ($m -lt 80) { $m = 80.0 }
+	return $m
+}
+# The window's non-body chrome height (title bar + the search line + margins). Once the window is laid out
+# use the REAL measured value (window height - body height); before first layout fall back to 42 plus the
+# search panel's height when it is already visible. Never throws (fails open to 42).
+function Get-SpsDialogChrome($Win) {
+	try {
+		$bh = $Win.FindName('DlgBodyHost')
+		$wh = [double]$Win.ActualHeight
+		$bhh = if ($bh) { [double]$bh.ActualHeight } else { 0.0 }
+		if ($wh -gt 0 -and $bhh -gt 0 -and $wh -gt $bhh) { return ($wh - $bhh) }
+	} catch {}
+	$c = 42.0
+	try { $sp = $Win.FindName('DlgSearchStatusPanel'); if ($sp -and "$($sp.Visibility)" -eq 'Visible') { $c += [double]$sp.ActualHeight } } catch {}
+	return $c
+}
 # WRAPPER: read the real window + monitor (or a test -Context), run the pure math, set Left/Top + the body
 # scroll cap. Fails open: any throw is caught, logged once as a fixed line + the exception type (no title
 # or body text), and the dialog still shows. With -Context it skips the live gates and uses the context.
@@ -345,34 +366,69 @@ function Set-SpsDialogPlacement($Win, [hashtable]$Context = $null) {
 			$W = [double]$ds.Width; $H = [double]$ds.Height
 		}
 		$p = Get-SpsDialogPlacement -Work $work -Bar $bar -OwnerCenter $owner -W $W -H $H
-		if ($p.Reason -eq 'NoRoom') { & $log 'This screen is too small to keep this window clear of the progress bar.' }
 		$Win.WindowStartupLocation = 'Manual'   # WPF coerces the string; keeps this path free of WPF types so tests can drive it
 		$Win.Left = $p.Left
 		$Win.Top = $p.Top
-		# ALWAYS cap the body so a dialog that grows after opening scrolls instead of covering the strip.
-		$bodyHost = $Win.FindName('DlgBodyHost')
-		if ($bodyHost) {
-			$outside = 42.0
-			try { $sp = $Win.FindName('DlgSearchStatusPanel'); if ($sp -and "$($sp.Visibility)" -eq 'Visible') { $outside += [double]$sp.ActualHeight } } catch {}
-			$keepTop = [double]$bar.Top - 8.0
-			$capBottom = if ($p.Reason -eq 'Below') { ([double]$work.Top + [double]$work.Height) } else { $keepTop }
-			$max = $capBottom - $p.Top - $outside
-			if ($max -lt 80) { $max = 80.0 }
-			$bodyHost.MaxHeight = $max
+		$keepTop = [double]$bar.Top - 8.0
+		$workTop = [double]$work.Top
+		$capBottom = if ($p.Reason -eq 'Below') { ([double]$work.Top + [double]$work.Height) } else { $keepTop }
+
+		if ($p.Reason -eq 'NoRoom') {
+			# Too small to keep the dialog clear of the strip: keep the default (centred) placement, set no
+			# cap, attach no correction/re-apply. Say so once per session (a flag, kept in the Context when testing).
+			$already = if ($Context) { [bool]$Context['NoRoomLogged'] } else { [bool]$script:SpsNoRoomLogged }
+			if (-not $already) {
+				& $log 'This screen is too small to keep this window clear of the progress bar.'
+				if ($Context) { $Context['NoRoomLogged'] = $true } else { $script:SpsNoRoomLogged = $true }
+			}
+			return
 		}
-		# real render only: correct Top/MaxHeight once if the drawn window still dips below the keep-out.
-		if (-not $Context) {
-			$Win.Add_ContentRendered({
-				try {
-					$kt = [double]$bar.Top - 8.0
-					if (($Win.Top + $Win.ActualHeight) -gt $kt -and $p.Reason -ne 'Below') {
-						$newTop = [Math]::Max([double]$work.Top, $kt - $Win.ActualHeight)
-						$Win.Top = $newTop
+
+		# Cap the body from the REAL chrome so a dialog that grows after opening (e.g. a search line appears)
+		# scrolls instead of covering the strip.
+		$bodyHost = $Win.FindName('DlgBodyHost')
+		if ($bodyHost) { $bodyHost.MaxHeight = Get-SpsBodyCap $capBottom $Win.Top (Get-SpsDialogChrome $Win) }
+
+		# Re-apply the cap whenever the search line shows/hides (its height changes the chrome). Measures the
+		# real chrome each time; nudges Top up by one clamped step only if the window would dip past the strip
+		# (never when placed Below). Fails open.
+		$reapply = {
+			try {
+				$bh = $Win.FindName('DlgBodyHost')
+				if (-not $bh) { return }
+				$chrome = Get-SpsDialogChrome $Win
+				$cap = Get-SpsBodyCap $capBottom $Win.Top $chrome
+				$bh.MaxHeight = $cap
+				if ($p.Reason -ne 'Below') {
+					$bottom = [double]$Win.Top + $chrome + $cap
+					if ($bottom -gt $keepTop) { $Win.Top = [Math]::Max($workTop, $keepTop - $chrome - $cap) }
+				}
+			} catch { & $log ('Dialog placement skipped (' + $_.Exception.GetType().Name + ').') }
+		}.GetNewClosure()
+
+		if ($Context) {
+			$Context['Reapply'] = $reapply   # the test drives the re-apply (no real IsVisibleChanged event fires)
+		} else {
+			# Attach exactly once per dialog (a second Set-SpsDialogPlacement call must not add a second handler).
+			if (-not $script:SpsPlaced) { $script:SpsPlaced = [System.Collections.Generic.HashSet[int]]::new() }
+			if ($script:SpsPlaced.Add($Win.GetHashCode())) {
+				try { $sp = $Win.FindName('DlgSearchStatusPanel'); if ($sp) { $sp.Add_IsVisibleChanged({ & $reapply }.GetNewClosure()) } } catch {}
+				$Win.Add_ContentRendered({
+					try {
+						$chrome = Get-SpsDialogChrome $Win
 						$bh = $Win.FindName('DlgBodyHost')
-						if ($bh) { $m2 = $kt - $newTop - 42.0; if ($m2 -lt 80) { $m2 = 80.0 }; $bh.MaxHeight = $m2 }
-					}
-				} catch {}
-			}.GetNewClosure())
+						if (($Win.Top + $Win.ActualHeight) -gt $capBottom) {
+							if ($p.Reason -ne 'Below') {
+								$newTop = [Math]::Max($workTop, $keepTop - $Win.ActualHeight)
+								$Win.Top = $newTop
+								if ($bh) { $bh.MaxHeight = Get-SpsBodyCap $keepTop $newTop $chrome }
+							} elseif ($bh) {
+								$bh.MaxHeight = Get-SpsBodyCap $capBottom $Win.Top $chrome
+							}
+						}
+					} catch { & $log ('Dialog placement skipped (' + $_.Exception.GetType().Name + ').') }
+				}.GetNewClosure())
+			}
 		}
 	} catch {
 		& $log ('Dialog placement skipped (' + $_.Exception.GetType().Name + ').')

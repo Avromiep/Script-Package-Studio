@@ -451,6 +451,38 @@ try {
 	# (d) no prefill at all, box typed by hand -> prompt; Yes = replace
 	$out = Run-Copy 'typed@contoso.com' '' @('jane@contoso.com') $true
 	Assert ((IdxFirst $script:Log 'confirm ') -ge 0 -and (LinesOf $out).Count -eq 1 -and $out -match 'jane@contoso.com') "B1(d) no prefill -> prompt; Yes = replace"
+
+	# ================= F4: de-duplication through the real Add All harness (all 6 variants) =================
+	# Three spellings of the same person (mixed case + a "(Full Access + Send As)" tag) must collapse to ONE
+	# grant/removal sequence per target: 2 cmdlet calls for a shared mailbox, 1 for a list or group.
+	Write-Host "F4 three spellings of one person = one sequence per target"
+	$dupPeople = "Jane@Contoso.com`njane@contoso.com`nJANE@contoso.com    (Full Access + Send As)"
+	function CountStart($log, [string]$cmd) { @($log | Where-Object { $_ -like "start $cmd *" }).Count }
+	# The 3 spellings de-dupe (OrdinalIgnoreCase) to the first-seen 'Jane@Contoso.com'. On ADD the handler's
+	# external-domain check must see that as internal, so make the accepted domain match its (first-seen)
+	# casing - the aim here is the DE-DUPE count, not the external path. (A separate, pre-existing case
+	# quirk in Get-AcceptedDomainList's HashSet is out of scope for this fix - L16.)
+	$savedAD = ${function:Get-AcceptedDomain}
+	function Get-AcceptedDomain { param($ErrorAction) [pscustomobject]@{ DomainName = 'Contoso.com' } }
+	# shared mailbox (add + remove) -> 2 steps, each run once
+	$tM = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$log = Run-Paste $dupPeople 'shared@contoso.com' 'add' 'Mailbox' $tM
+	Assert ((CountStart $log 'Add-MailboxPermission') -eq 1 -and (CountStart $log 'Add-RecipientPermission') -eq 1) "F4 shared mailbox add: one Full Access + one Send As (deduped)" ("mbx=" + (CountStart $log 'Add-MailboxPermission') + " sa=" + (CountStart $log 'Add-RecipientPermission'))
+	$log = Run-Paste $dupPeople 'shared@contoso.com' 'remove' 'Mailbox' $tM
+	Assert ((CountStart $log 'Remove-MailboxPermission') -eq 1 -and (CountStart $log 'Remove-RecipientPermission') -eq 1) "F4 shared mailbox remove: one of each (deduped)"
+	# distribution list (add + remove) -> 1 step
+	$tD = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste $dupPeople 'dl@contoso.com' 'add' 'DistributionList' $tD
+	Assert ((CountStart $log 'Add-DistributionGroupMember') -eq 1) "F4 distribution list add: one member add (deduped)"
+	$log = Run-Paste $dupPeople 'dl@contoso.com' 'remove' 'DistributionList' $tD
+	Assert ((CountStart $log 'Remove-DistributionGroupMember') -eq 1) "F4 distribution list remove: one member remove (deduped)"
+	# Microsoft 365 group (add + remove) -> 1 step
+	$tG = @{ 'jane@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'grp@contoso.com'=@{Details='GroupMailbox';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste $dupPeople 'grp@contoso.com' 'add' 'UnifiedGroup' $tG
+	Assert ((CountStart $log 'Add-UnifiedGroupLinks') -eq 1) "F4 Microsoft 365 group add: one member add (deduped)"
+	$log = Run-Paste $dupPeople 'grp@contoso.com' 'remove' 'UnifiedGroup' $tG
+	Assert ((CountStart $log 'Remove-UnifiedGroupLinks') -eq 1) "F4 Microsoft 365 group remove: one member remove (deduped)"
+	${function:Get-AcceptedDomain} = $savedAD
 }
 finally {
 	Set-Location $start

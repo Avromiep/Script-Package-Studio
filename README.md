@@ -43,7 +43,7 @@ A modern WPF interface with dark and light themes (toggle in the title bar; your
 
 **Tenant switcher:** Sign in to multiple Microsoft tenants and switch between them from the dropdown at the top. Saved tenants are remembered in `tenants.json` (names, accounts and tenant ids only - credentials stay in the Microsoft token caches), so switching to a known tenant usually reconnects without any prompt. Use *+ Add a tenant...* in the dropdown to sign in to another tenant, the trash button to forget one, and Connect/Disconnect to control the session without relaunching (Disconnect asks for confirmation first, so you can't drop the session by accident). See the [scripts](#scripts) section below for which scripts need a connected tenant.
 
-**Active Directory user search:** The AD user fields on Block-User and Terminate find the account from your domain - type a full name **or** a username and pick the person from the dropdown (it shows both and flags disabled accounts). It's a fast local lookup, so it only works when you're on a machine with the Active Directory module (e.g. a domain controller). On **Terminate** the *AD user* box is a pick-from-list picker: type a name or username, or **paste an email**, see the matching people, and pick the person - picking *is* the confirmation, so Block runs straight away on exactly who you chose. Clicking Block with no one picked just opens the list and changes nothing (even if you typed an exact username). If the account you pick doesn't actually carry the email you pasted, Block first asks a plain *Email doesn't match* Yes/No (No by default) before doing anything.
+**Active Directory user search:** The AD user fields on Block-User and Terminate find the account from your domain - type a full name **or** a username and pick the person from the dropdown (it shows both and flags disabled accounts). It's a fast local lookup, so it only works when you're on a machine with the Active Directory module (e.g. a domain controller). On **Terminate** the *AD user* box is a pick-from-list picker: type a name or username, or **paste an email**, see the matching people, and pick the person - it fills in their username, and picking *is* the confirmation, so Block then runs for exactly who you chose. Clicking Block with no one picked just opens the list and changes nothing (even if you typed an exact username). If the account you pick doesn't actually carry the email you pasted, Block first asks a plain *Email doesn't match* Yes/No (No by default) before doing anything.
 
 **Recipient search:** Fields that take an email address (member, mailbox, group, user...) offer type-ahead search of the connected tenant - start typing a name or address and pick the recipient from the dropdown; non-user mailboxes (shared, distribution list, Teams/M365 group, room) are tagged so you can tell them apart. On sign-in the app indexes the tenant's recipients in the background so lookups are instant; a small status light on the home screen (and mirrored onto any script window that uses the search) shows *Preparing tenant search* while it loads and *Tenant search ready* once it's done. The whole feature can be turned off under *Recipient search* in Settings.
 
@@ -71,7 +71,8 @@ Single or bulk (Open Template). The contact bulk template is a CSV (DisplayName 
 ### Add-DistributionListMember
 
 *Requires sign in.*  
-Add a single member or multiple members to a distribution list.
+Add a single member or multiple members to a distribution list.  
+In **Paste List**, **Load people from a mailbox or group...** loads the people of a shared mailbox, distribution list or Microsoft 365 group into the box to review before you press Add All (it only reads). See [Add-MailboxMember](#add-mailboxmember).
 
 ### Add-EmailAlias
 
@@ -85,6 +86,8 @@ Also has options for adding aliases in bulk.
 Add a member to another mailbox. It can be a shared mailbox or just another user's email.  
 Also has options for adding members in bulk.  
 Also has buttons for adding only SendAs, SendOnBehalf or FullAccess permissions (FullAccess is also known as ReadAndManage).  
+**Load people from a mailbox or group... (in Paste List):** In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.
+
 **Copy a user's access:** the *Copy access from a user...* button mirrors everything one user has onto another - shared / other-mailbox access (Full Access + Send As), distribution lists, and Teams / Microsoft 365 groups (security groups optional). Enter a *From* and a *To* user, choose what to look for, and click **Preview**. It lists everything it finds as a **checklist, each item labeled with its Exchange type** (shared mailbox, user's mailbox, distribution list, Teams / Microsoft 365 group, security group). **Personal (user) mailboxes come unchecked** - so nothing personal is copied unless you deliberately tick it - while shared mailboxes, lists and groups come checked. Review, tick/untick (there are *All* / *None* shortcuts), then **Copy selected** applies only what's ticked. This matters because a mailbox is classified by its *type*, not how it's used: a personal mailbox that your org uses like a shared one still shows as a user's mailbox, so you decide. Group memberships and Send As are found instantly; Full Access on a **user** mailbox is only discovered when you tick *scan user mailboxes for Full Access* (slower - it scans every mailbox). Dynamic and on-prem-synced groups are listed as skipped since their membership can't be edited here.
 
 ### Add-TrustedSender
@@ -96,6 +99,7 @@ Adds an email address or domain to the trusted senders list for all mailboxes in
 
 *Requires sign in.*  
 Add a single or multiple members to a Unified/Office365 Group.  
+In **Paste List**, **Load people from a mailbox or group...** loads the people of a shared mailbox, distribution list or Microsoft 365 group into the box to review before you press Add All (it only reads). See [Add-MailboxMember](#add-mailboxmember).
 
 ### Add-AutoReply
 

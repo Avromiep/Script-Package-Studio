@@ -5,7 +5,7 @@
 - On an add, 'not found' is a failure, never 'already there'.
 - A lookup that feeds a disable or any other change is read-only and exact: one match for the current text, its confirmation expires when the text changes, and an AD or connection error is 'couldn't check', never 'not found'.
 - Terminate: only picking a person from the AD user dropdown sets the confirm stamp (no paste, LostFocus or Block click does, even for an exact typed username); any text change clears it; every Block run clears it in its finally; Block without a current pick opens the list and never disables. A pick from an email whose account lacks that email asks Yes/No ('Email doesn't match', No is the default) before the AD re-check; No keeps the pick and disables nothing; the entered email is shown only in that popup and never logged.
-- "Copy members from..." and anything like it is read-only until the user presses the action button: it only ever calls the read cmdlets, never grants or writes, and it is tied to the signed-in tenant at read time - refuse if a switch is mid-flight, and refuse to act on a copied list if the tenant changed since it was copied.
+- "Load people from a mailbox or group..." (formerly "Copy members from...") and anything like it is read-only until the user presses the action button: it only ever calls the read cmdlets, never grants or writes, and it is tied to the signed-in tenant at read time - refuse if a switch is mid-flight, and refuse to act on a copied list if the tenant changed since it was copied.
 - Reading who has access to a mailbox drops inherited rights, Deny entries, NT AUTHORITY\SELF and other system principals, and unresolved raw SIDs (orphans), through one shared filter - never grant from those.
 - Reading a list's or group's members never truncates silently (read one past the cap and refuse when it's too big), never auto-expands a nested group, and never tries to expand a dynamic distribution list.
 - No recipient lists, addresses or SIDs are ever written to disk, a log or a transcript. The console/timing lines carry counts only.
@@ -15,3 +15,4 @@
 - No telemetry. Never log passwords. Don't install, uninstall or switch anything in his real PowerShell module folders or on his work servers. Never use -SkipPublisherCheck, Set-PSRepository or Set-ExecutionPolicy.
 - Tests mock Exchange and Graph and never connect to a real tenant. Manual checks use a test account only.
 - Never edit or delete a GitHub release or tag. No force-push. Nothing is released until Avromi types "release it".
+- When you change a script or feature, update that script's in-app instructions to match, and the README if it's affected. If nothing needs updating, say "no docs affected."

@@ -227,7 +227,7 @@ $r = Get-SourceMembers -Source 'hd@contoso.com' -Which 'full' -TargetCount 1 -Wa
 Assert (-not $r.Ok) ">50 with No loads nothing (never a partial load)"
 $script:Confirm = $true; $script:Calls = [System.Collections.Generic.List[string]]::new()
 $r = Get-SourceMembers -Source 'hd@contoso.com' -Which 'full' -TargetCount 1 -WarnPeople 50 -WarnPairs 500
-Assert ($r.Ok -and $r.N -eq 60 -and ($script:Calls | Where-Object { $_ -like 'confirm Large copy*' }).Count -eq 1) ">50 with Yes loads all 60 after the Large-copy confirm"
+Assert ($r.Ok -and $r.N -eq 60 -and ($script:Calls | Where-Object { $_ -like 'confirm Large load*' }).Count -eq 1) ">50 with Yes loads all 60 after the Large-load confirm"
 
 # ---- pairs gate: 10 people x 60 targets > 500 triggers the confirm ----
 Reset-State
@@ -341,13 +341,91 @@ $cb = if ($copyBlockAst) { $copyBlockAst.Extent.Text } else { '' }
 Assert ($cb -match 'Get-CopyTenantStamp' -and $cb -match 'Tenant changed while loading') "CopyFromBtn stamps the tenant at T0 and re-checks at T1"
 Assert ($cb -match 'Lock-ScriptWindow \$win' -and $cb -match 'Unlock-ScriptWindow') "CopyFromBtn locks the window and unlocks in a finally"
 Assert ($cb -notmatch 'Reset-Throughput' -and $cb -notmatch 'Complete-Progress') "CopyFromBtn never touches the throughput/complete progress readout"
-Assert ($cb -match "copy: source=" -and $cb -notmatch 'Write-Host.*\$_\.Email') "the copy console line is counts-only (no address/name)"
+Assert ($cb -match "load people: source=" -and $cb -notmatch 'Write-Host.*\$_\.Email') "the load-people console line is counts-only (no address/name)"
 Assert ($cb -match 'No = add to them' -and $cb -match 'TrimEnd\(\) \+' ) "closing the Replace question ADDS, never destroys the typed list"
 
 # ---- the Add All block: refuses + clears a list whose tenant changed since copy ----
 $ab = if ($addBlockAst) { $addBlockAst.Extent.Text } else { '' }
 Assert ($ab -match '\$copyState' -and $ab -match 'Get-CopyTenantStamp' -and $ab -match '\$pasteBox\.Text = ''''') "Add All compares the copy stamp and clears PasteInput on a tenant change"
-Assert ($ab -match 'copied it again|copy it again') "Add All tells the user to copy the list again"
+Assert ($ab -match 'load them again') "Add All tells the user to load the people again"
+
+# =====================================================================================
+Write-Host 'Rename + (i) tooltips + docs (commit A)'
+
+# ---- pull the $copyBlock XAML here-string (the add-only load section) by AST ----
+$cbXaml = ($s1ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $a.Value -match 'CopyFromInfo' }, $true) | Select-Object -First 1).Value
+Assert ([bool]$cbXaml) "found the add-only load-section XAML here-string"
+
+# parse it as XML wrapped with the WPF presentation + x namespaces
+$ns = "xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'"
+$xmlOk = $true
+try { [xml]$cx = "<sp $ns>`n$cbXaml`n</sp>" } catch { $xmlOk = $false }
+Assert $xmlOk "the load section parses as XML under the WPF + x namespaces"
+$nodes = if ($xmlOk) { @($cx.SelectNodes('//*')) } else { @() }
+function NodeByName($name) { $nodes | Where-Object { $_.GetAttribute('x:Name') -eq $name } | Select-Object -First 1 }
+
+# both (i) icons exist with the right glyph + help cursor
+$info1 = NodeByName 'CopyFromInfo'; $info2 = NodeByName 'CopyFromWhichInfo'
+Assert ([bool]$info1 -and [bool]$info2) "both (i) icons (CopyFromInfo, CopyFromWhichInfo) exist"
+Assert ($info1 -and $info1.GetAttribute('Cursor') -eq 'Help' -and $info1.GetAttribute('Text') -eq ([char]0xEA88).ToString()) "header icon uses the info glyph and a Help cursor"
+Assert ($info2 -and $info2.GetAttribute('ToolTipService.ShowDuration') -eq '30000' -and $info2.GetAttribute('ToolTipService.InitialShowDelay') -eq '200') "dropdown icon sets the long ShowDuration + short InitialShowDelay"
+
+# tooltips equal the exact A3 text (after trimming)
+$ttHeader = @'
+Load people from a mailbox or group... only READS. Type a shared mailbox, distribution list or Microsoft 365 group, then click the button: its people's email addresses are put in the paste box below so you can review them and delete anyone. Nothing is changed on the source, and nothing is added anywhere until you press Add All. Nested groups, guests, contacts, disabled accounts and addresses outside your tenant's domains are left out and listed under Not loaded. To give someone the same access as one existing person, use Copy access from a user... instead (a button on the Add Mailbox Member screen).
+'@
+$ttWhich = @'
+For Load people from a mailbox or group..., this is used only when the source is a shared mailbox. For a distribution list or Microsoft 365 group this dropdown is ignored. It picks who to load, based on who has direct access to that mailbox: either Full Access or Send As (default) = anyone with at least one of them; both = only people with both; Full Access = only people who can open the mailbox; Send As = only people who can send as it. This only reads the access list. Note: Add All gives everyone loaded Full Access, Send As and Outlook auto-mapping on each shared mailbox target, even if they had only one right at the source.
+'@
+Assert ($info1 -and $info1.GetAttribute('ToolTip').Trim() -eq $ttHeader.Trim()) "header tooltip is exactly the A3 text"
+Assert ($info2 -and $info2.GetAttribute('ToolTip').Trim() -eq $ttWhich.Trim()) "dropdown tooltip is exactly the A3 text"
+# no short forms of the long type names
+foreach ($tt in @($ttHeader, $ttWhich)) {
+	$short = ($tt -match '\bM365\b') -or ($tt -match '\bDLs?\b') -or ($tt -match '\bdistro\b') -or ($tt -match 'Microsoft365')
+	Assert (-not $short) "no short form of distribution list / Microsoft 365 group in a tooltip"
+}
+
+# the icon x:Names appear ONLY inside the load section, nowhere else in scripts1.ps1
+$s1Text = Get-Content $s1 -Raw
+foreach ($nm in 'CopyFromInfo', 'CopyFromWhichInfo') {
+	$inFile = ([regex]::Matches($s1Text, [regex]::Escape($nm))).Count
+	$inBlock = ([regex]::Matches($cbXaml, [regex]::Escape($nm))).Count
+	Assert ($inBlock -ge 1 -and $inFile -eq $inBlock) "$nm appears only inside the load section ($inFile in file, $inBlock in block)"
+}
+
+# structure: first child is the heading Grid (old leading Divider gone); button + expander renamed
+if ($xmlOk) {
+	$first = $cx.DocumentElement.ChildNodes | Where-Object { $_.NodeType -eq 'Element' } | Select-Object -First 1
+	Assert ($first -and $first.LocalName -eq 'Grid') "first child of the load section is the heading Grid (no leading Divider)"
+}
+$btn = $nodes | Where-Object { $_.LocalName -eq 'Button' -and $_.GetAttribute('x:Name') -eq 'CopyFromBtn' } | Select-Object -First 1
+Assert ($btn -and $btn.GetAttribute('Content') -eq 'Load people from a mailbox or group...') "the button Content is the new name"
+$exp = $nodes | Where-Object { $_.LocalName -eq 'Expander' } | Select-Object -First 1
+Assert ($exp -and $exp.GetAttribute('Header') -eq 'Not loaded') "the Not-loaded expander header is renamed"
+
+# no visible string (Text/Content/Header/ToolTip) still says the old phrases ('copy from' excludes x:Names)
+$visible = @()
+foreach ($n in $nodes) { foreach ($a in 'Text', 'Content', 'Header', 'ToolTip') { $v = $n.GetAttribute($a); if ($v) { $visible += $v } } }
+$vis = ($visible -join ' || ')
+Assert ($vis -notmatch '(?i)Copy members from' -and $vis -notmatch '(?i)Not copied' -and $vis -notmatch '(?i)copy from ') "no visible string says 'Copy members from', 'Not copied' or 'copy from'"
+
+# the load section sits BEFORE the PasteInput grid in the dialog body, and only exists in add mode
+$body = ($s1ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $a.Value -match 'PasteInput' }, $true) | Select-Object -First 1).Extent.Text
+Assert ([bool]$body -and $body.IndexOf('$copyBlock') -ge 0 -and $body.IndexOf('$copyBlock') -lt $body.IndexOf('PasteInput')) "the load section is placed before the PasteInput grid"
+$fn = ($s1ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'New-PasteMembersDialog' }, $true) | Select-Object -First 1).Extent.Text
+Assert ($fn -match "(?s)\`$copyBlock = ''[^\n]*\n\s*\`$rightsBlock = ''[^\n]*\n\s*if \(-not \`$isRemove\) \{\s*\n\s*\`$copyBlock = @'") "the load section is assigned only inside 'if (-not `$isRemove)' (absent in remove mode)"
+
+# ---- docs: in-app help rows, README paragraph, no 'straight away', CLAUDE.md rule, scripts2 comment ----
+$helpExact = 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'
+$mainText = Get-Content (Join-Path $repo 'MainGUI.ps1') -Raw
+$readmeText = Get-Content (Join-Path $repo 'README.md') -Raw
+$claudeText = Get-Content (Join-Path $repo 'CLAUDE.md') -Raw
+$s2Text = Get-Content (Join-Path $repo 'src\scripts2.ps1') -Raw
+Assert (([regex]::Matches($mainText, [regex]::Escape($helpExact))).Count -ge 3) "the exact Load-people Steps entry is in all three Add help rows"
+Assert ($readmeText -match [regex]::Escape($helpExact)) "the exact Load-people paragraph is in the README"
+Assert ($mainText -notmatch 'straight away' -and $readmeText -notmatch 'straight away') "Terminate help + README no longer say 'straight away'"
+Assert (([regex]::Matches($claudeText, [regex]::Escape("update that script's in-app instructions to match"))).Count -eq 1) "the CLAUDE.md docs-rule bullet is present exactly once"
+Assert ($s2Text -notmatch 'once a lookup CONFIRMED') "scripts2.ps1 no longer has the stale v3.4.13 comment"
 
 Write-Host ""
 if ($script:Fail) { Write-Host "COPY MEMBERS TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }

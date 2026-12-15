@@ -2309,12 +2309,7 @@ function Terminate-Disable-ADAndEmailAccounts {
 		return @{ Added = @($addedAll); Failed = @($failedAll) }
 	}
 
-	# --- v3.4.13: read-only, confirmed AD lookup for the "AD user" box (C1-C5, C7) ---
-	# $adCtx is the shared, MUTABLE lookup state (a pscustomobject, so the nested handlers mutate it by
-	# reference rather than making dead local copies):
-	#   Stamp      = @{ Text; Sam } once a lookup CONFIRMED the exact text in the box (else $null)
-	#   Suppress   = $true only while we replace the box text ourselves, so our own TextChanged doesn't clear the stamp
-	#   OpenTenant = the tenant snapshot from when this window opened (C7)
+	# --- AD user box: read-only lookup + pick list (v3.4.13, picker v3.4.15); only a pick sets the confirm stamp ---
 	$adUserStatus = $null
 	# $adCtx is the shared, MUTABLE pick state (a pscustomobject, so the nested handlers mutate it by reference):
 	#   Stamp      = @{ Text; Sam; Name; EmailMismatch; EnteredEmail } once a person is PICKED from the list (else $null)

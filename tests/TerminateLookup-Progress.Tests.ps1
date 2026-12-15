@@ -43,13 +43,15 @@ $toPlainFn = Fn $uiast 'ConvertTo-PlainAddress'
 $testPickFn = Fn $uiast 'Test-PickAddress'
 $testSamFn = Fn $uiast 'Test-AdSamUsable'
 $confirmFn = Fn $uiast 'Confirm-YesNo'
+# v3.4.17 C1: the pure "does this account carry (or share the domain of) the pasted email?" helper.
+$emailMatchFn = Fn $uiast 'Test-AdEmailMatchesAccount'
 $onPickedFn = Fn $s2ast 'OnAdUserPicked'
 $showPickFn = Fn $s2ast 'Show-AdPickList'
 $textChangedFn = Fn $s2ast 'OnAdUserTextChanged'
 $astSingle = HandlerAst $s2ast 'OnBlockButtonClick' 'Disable-OneEmail $email'
 $astBulk = HandlerAst $s2ast 'OnDisableBulkButtonClick' 'Import-Csv $csv'
 $astMember = Fn $s2ast 'OnTermAddMemberClick'
-foreach ($p in @(@{N='Resolve-AdUserForTerminate';A=$resolveFn},@{N='Test-HarmlessMemberError';A=$harmlessFn},@{N='Disable-OneAd';A=$disableOneAdFn},@{N='Invoke-AutoReplyPrompt';A=$autoReplyFn},@{N='Find-AdUsersForTerminatePick';A=$findFn},@{N='ConvertTo-PlainAddress';A=$toPlainFn},@{N='Test-PickAddress';A=$testPickFn},@{N='Test-AdSamUsable';A=$testSamFn},@{N='Confirm-YesNo';A=$confirmFn},@{N='OnAdUserPicked';A=$onPickedFn},@{N='Show-AdPickList';A=$showPickFn},@{N='OnAdUserTextChanged';A=$textChangedFn},@{N='OnBlockButtonClick single';A=$astSingle},@{N='OnDisableBulkButtonClick';A=$astBulk},@{N='OnTermAddMemberClick';A=$astMember})) {
+foreach ($p in @(@{N='Resolve-AdUserForTerminate';A=$resolveFn},@{N='Test-HarmlessMemberError';A=$harmlessFn},@{N='Disable-OneAd';A=$disableOneAdFn},@{N='Invoke-AutoReplyPrompt';A=$autoReplyFn},@{N='Find-AdUsersForTerminatePick';A=$findFn},@{N='ConvertTo-PlainAddress';A=$toPlainFn},@{N='Test-PickAddress';A=$testPickFn},@{N='Test-AdSamUsable';A=$testSamFn},@{N='Confirm-YesNo';A=$confirmFn},@{N='Test-AdEmailMatchesAccount';A=$emailMatchFn},@{N='OnAdUserPicked';A=$onPickedFn},@{N='Show-AdPickList';A=$showPickFn},@{N='OnAdUserTextChanged';A=$textChangedFn},@{N='OnBlockButtonClick single';A=$astSingle},@{N='OnDisableBulkButtonClick';A=$astBulk},@{N='OnTermAddMemberClick';A=$astMember})) {
 	if (-not $p.A) { Write-Host "  FAIL  could not extract: $($p.N)" -ForegroundColor Red; exit 1 }
 }
 
@@ -735,6 +737,7 @@ Remove-Item function:Find-AdUsersForTerminatePick -ErrorAction SilentlyContinue
 . ([scriptblock]::Create($testSamFn.Extent.Text))
 . ([scriptblock]::Create($toPlainFn.Extent.Text))
 . ([scriptblock]::Create($testPickFn.Extent.Text))
+. ([scriptblock]::Create($emailMatchFn.Extent.Text))   # v3.4.17 C1: the finder calls this per username-only row
 . ([scriptblock]::Create($findFn.Extent.Text))
 
 $script:ADU = @{}; $script:ADUFilters = $null; $script:ADUCalls = 0; $script:ADUThrow = $false; $script:ModuleOk = $true; $script:ModuleChecks = 0
@@ -1098,6 +1101,117 @@ Assert (-not (Has $script:Order 'resolve') -and -not (Has $script:Order 'disable
 Run-BulkMode -ad $true -email $false
 Assert ((Has $script:Order 'disable-onead alice') -and -not (Has $script:Order 'disable-oneemail')) "(modes) AD-only bulk disables AD, runs no mailbox"
 Assert ($script:OpenCalls -eq 0 -and $script:ConfirmCalls -eq 0) "(modes) AD-only bulk uses no picker and no Yes/No"
+
+# ===================================================================================================
+#  PART I - v3.4.17 Commit 1: the "Email doesn't match" warning fires ONLY when the pasted email
+#  really points to another domain (or the tenant's domain list can't be read). Tests the pure
+#  Test-AdEmailMatchesAccount, the finder's new EmailMismatch property (with a mocked accepted-domain
+#  lookup), and OnAdUserPicked / Block driven by it.
+# ===================================================================================================
+Write-Host ""
+Write-Host "PART I (v3.4.17 C1): Test-AdEmailMatchesAccount + finder EmailMismatch + the domain-aware warning"
+
+$dom = { param([string[]]$d) $s = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase); foreach ($x in $d) { [void]$s.Add($x) }; return , $s }
+$contoso = & $dom @('contoso.com', 'contoso.onmicrosoft.com')
+$bothTenant = & $dom @('contoso.com', 'fabrikam.com')
+
+# ---- (C1-a..i) the pure helper ----
+Write-Host "(C1-a) a name-matched account whose UPN is on another domain, email elsewhere -> warn (false)"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@othercompany.com' 'jsmith' 'jsmith@corp.local' '' @() $contoso) -eq $false) "(C1-a) othercompany email, corp.local UPN, empty mail -> false"
+Write-Host "(C1-b) same account, email on a tenant domain, no routable address to contradict -> no warn (3b)"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' 'jsmith@corp.local' '' @() $contoso) -eq $true) "(C1-b) tenant-domain email + empty mail/proxy + corp.local UPN -> true (3b)"
+Write-Host "(C1-c) with no accepted list rule 3b is off -> warn"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' 'jsmith@corp.local' '' @() $null) -eq $false) "(C1-c) Accepted null -> false"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' 'jsmith@corp.local' '' @() (& $dom @())) -eq $false) "(C1-c) Accepted empty -> false"
+Write-Host "(C1-d) a full-address match is case/dot/space-insensitive -> no warn (rule 2)"
+Assert ((Test-AdEmailMatchesAccount 'JSMITH@Contoso.COM' 'jsmith' 'jsmith@corp.local' 'jsmith@contoso.com' @() $null) -eq $true) "(C1-d) mail equals the email, case-folded"
+Assert ((Test-AdEmailMatchesAccount '  JSMITH@Contoso.COM.  ' 'jsmith' '' 'jsmith@contoso.com' @() $null) -eq $true) "(C1-d) trailing dot + spaces still match"
+Write-Host "(C1-e) smtp:/SMTP:/single-string proxies prove the match; x500:/SIP: never count"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' '' @('smtp:jsmith@contoso.com') $null) -eq $true) "(C1-e) a lower-case smtp: proxy matches"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' '' @('SMTP:jsmith@contoso.com') $null) -eq $true) "(C1-e) an upper-case SMTP: proxy matches"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' '' 'smtp:jsmith@contoso.com' $null) -eq $true) "(C1-e) a single-string proxy (not an array) matches"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' '' @('x500:/o=x', 'SIP:jsmith@contoso.com') $null) -eq $false) "(C1-e) x500:/SIP: entries never count -> warn"
+Write-Host "(C1-f) a routable address or UPN on a different (even tenant) domain contradicts -> warn"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' 'jsmith@fabrikam.com' @() $bothTenant) -eq $false) "(C1-f) mail at fabrikam.com vs contoso.com -> false"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' 'jsmith@fabrikam.com' '' @() $bothTenant) -eq $false) "(C1-f) UPN at an accepted-but-different domain blocks 3b -> false"
+Write-Host "(C1-g) subdomains are not equal (exact domain match only)"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@a.contoso.com' 'jsmith' '' 'jsmith@contoso.com' @() $null) -eq $false) "(C1-g) a.contoso.com vs contoso.com -> false"
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' 'jsmith@a.contoso.com' @() $null) -eq $false) "(C1-g) contoso.com vs a.contoso.com -> false"
+Write-Host "(C1-h) blank / null / no '@' / empty local or domain -> warn"
+foreach ($bad in @('', '   ', 'bob', '@d.com', 'bob@')) {
+	Assert ((Test-AdEmailMatchesAccount $bad 'jsmith' '' 'jsmith@contoso.com' @() $null) -eq $false) "(C1-h) '$bad' -> false"
+}
+Assert ((Test-AdEmailMatchesAccount $null 'jsmith' '' 'jsmith@contoso.com' @() $null) -eq $false) "(C1-h) a null email -> false"
+Write-Host "(C1-i) a throwing/malformed Accepted is caught -> warn, never a match"
+$boom = [pscustomobject]@{}; $boom | Add-Member ScriptMethod ToString { throw 'boom' } -Force
+Assert ((Test-AdEmailMatchesAccount 'jsmith@contoso.com' 'jsmith' '' '' @() @($boom)) -eq $false) "(C1-i) an Accepted entry that throws on ToString -> false (caught)"
+
+# ---- (C1-finder) the finder tags a username-only row EmailMismatch per the tenant's accepted domains ----
+Write-Host "(C1-finder) EmailMismatch is false when the tenant owns the email's domain, true when it doesn't; verified rows false; the accepted lookup is at most once and skipped when signed out"
+Remove-Item function:Find-AdUsersForTerminatePick -ErrorAction SilentlyContinue
+. ([scriptblock]::Create($findFn.Extent.Text))   # the REAL finder again (PART H left a mock in place)
+$script:SignedIn = $true
+$script:AcceptedSet = $null
+$script:AccLookups = 0
+function Test-SignedIn { return $script:SignedIn }
+function Get-AcceptedDomainList { $script:AccLookups++; return $script:AcceptedSet }
+
+# username-only account (sam = name part), UPN on corp.local, no mail/proxy; the email is on a tenant domain
+function Set-NameOnlyAccount { RF; $script:ADU['userprincipalname=jsmith@contoso.com'] = @(); $script:ADU['mail=jsmith@contoso.com'] = @(); $script:ADU['proxyaddresses=jsmith@contoso.com'] = @(); $script:ADU['samaccountname=jsmith'] = @(U2 'jsmith' 'J Smith' 'jsmith@corp.local' '' @()) }
+
+Set-NameOnlyAccount; $script:AcceptedSet = $contoso; $script:AccLookups = 0
+$row = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com' | Where-Object { $_.Sam -eq 'jsmith' })[0]
+Assert ($row.How -eq 'username' -and $row.EmailMismatch -eq $false) "(C1-finder) tenant owns the email's domain -> EmailMismatch false" "how=$($row.How) em=$($row.EmailMismatch)"
+Assert ($script:AccLookups -eq 1) "(C1-finder) the accepted-domain lookup ran at most once" "lookups=$($script:AccLookups)"
+
+Set-NameOnlyAccount; $script:AcceptedSet = (& $dom @('fabrikam.com')); $script:AccLookups = 0
+$row = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com' | Where-Object { $_.Sam -eq 'jsmith' })[0]
+Assert ($row.EmailMismatch -eq $true) "(C1-finder) the email's domain is not a tenant domain -> EmailMismatch true" "em=$($row.EmailMismatch)"
+
+# verified-by-address rows never warn and never consult the accepted list
+RF; $script:AcceptedSet = (& $dom @('fabrikam.com')); $script:AccLookups = 0
+$script:ADU['proxyaddresses=jsmith@contoso.com'] = @(U2 'jsmith' 'J Smith' 'jsmith@corp.local' '' @('SMTP:jsmith@contoso.com'))
+$row = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com' | Where-Object { $_.Sam -eq 'jsmith' })[0]
+Assert ($row.How -eq 'email' -and $row.EmailMismatch -eq $false) "(C1-finder) an address-verified row is How email, EmailMismatch false"
+Assert ($script:AccLookups -eq 0) "(C1-finder) a verified row never reads the accepted-domain list"
+
+# signed out: the lookup is never attempted (and the row still warns, fail-closed)
+Set-NameOnlyAccount; $script:AcceptedSet = $contoso; $script:AccLookups = 0; $script:SignedIn = $false
+$row = @(Find-AdUsersForTerminatePick 'jsmith@contoso.com' | Where-Object { $_.Sam -eq 'jsmith' })[0]
+Assert ($script:AccLookups -eq 0 -and $row.EmailMismatch -eq $true) "(C1-finder) signed out -> 0 accepted lookups and the row still warns" "lookups=$($script:AccLookups) em=$($row.EmailMismatch)"
+$script:SignedIn = $true
+
+# ---- (C1-pick) OnAdUserPicked / Block honour the finder's EmailMismatch, and fail safe without the property ----
+Write-Host "(C1-pick) a no-mismatch pick never warns; a true-mismatch pick warns; a row without the property still warns"
+Remove-Item function:Find-AdUsersForTerminatePick -ErrorAction SilentlyContinue
+function Find-AdUsersForTerminatePick([string]$Text) { $script:FindCalls++; $script:Order.Add("find $("$Text".Trim())"); return @($script:FindRows) }
+function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '', [switch]$DefaultNo) { $script:ConfirmCalls++; $script:ConfirmSeen = @{ Title = $Title; Message = $Message; DefaultNo = [bool]$DefaultNo }; $script:Order.Add("confirm $Title"); return $script:ConfirmAnswer }
+
+# a username-match row that the finder cleared (EmailMismatch=$false): OnAdUserPicked stamps no mismatch, Block never asks.
+# NOTE: real finder rows are pscustomobjects (where $row.PSObject.Properties['EmailMismatch'] resolves); hashtable rows
+# below deliberately omit the property to exercise the fail-safe path.
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $false -adText 'jsmith@contoso.com'
+OnAdUserPicked ([pscustomobject]@{ Name = 'J Smith'; Sam = 'jsmith'; How = 'username'; QueryAddress = 'jsmith@contoso.com'; IsInfo = $false; Pickable = $true; EmailMismatch = $false })
+Assert (-not $script:adCtx.Stamp.EmailMismatch -and $script:adCtx.Stamp.EnteredEmail -eq '') "(C1-pick) a finder-cleared username row -> no mismatch stamp, no entered email"
+$script:ConfirmAnswer = $true; Fire $sbSingle
+Assert ($script:ConfirmCalls -eq 0 -and (@($script:Order | Where-Object { $_ -eq 'disable-onead jsmith' }).Count -eq 1)) "(C1-pick) Block never asks Yes/No for a cleared row, disables once"
+
+# a true-mismatch row (EmailMismatch=$true): the warning still fires; No disables nothing
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $false -adText 'jsmith@othercompany.com'
+OnAdUserPicked ([pscustomobject]@{ Name = 'J Smith'; Sam = 'jsmith'; How = 'username'; QueryAddress = 'jsmith@othercompany.com'; IsInfo = $false; Pickable = $true; EmailMismatch = $true })
+Assert ($script:adCtx.Stamp.EmailMismatch -and $script:adCtx.Stamp.EnteredEmail -eq 'jsmith@othercompany.com') "(C1-pick) a true-mismatch row stamps EmailMismatch with the entered email"
+$script:ConfirmAnswer = $false; Fire $sbSingle
+Assert ($script:ConfirmCalls -eq 1 -and -not (Has $script:Order 'disable-onead')) "(C1-pick) a different-domain pick warns, and No disables nothing"
+
+# fail safe: a row WITHOUT the EmailMismatch property falls back to the old How-based warning
+ResetH; $script:ResolveMap['jsmith'] = (FoundRes 'jsmith')
+Set-SingleControls -ad $true -email $false -adText 'jsmith@contoso.com'
+OnAdUserPicked @{ Name = 'J Smith'; Sam = 'jsmith'; How = 'username'; QueryAddress = 'jsmith@contoso.com'; IsInfo = $false; Pickable = $true }
+Assert ($script:adCtx.Stamp.EmailMismatch) "(C1-pick) a row with no EmailMismatch property falls back to warning (fail safe)"
+$script:ConfirmAnswer = $false; Fire $sbSingle
+Assert ($script:ConfirmCalls -eq 1 -and -not (Has $script:Order 'disable-onead')) "(C1-pick) the fail-safe row still asks Yes/No, and No disables nothing"
 
 Write-Host ""
 if ($script:Fail) { Write-Host "TERMINATE LOOKUP TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }

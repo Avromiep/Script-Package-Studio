@@ -2343,7 +2343,11 @@ function Terminate-Disable-ADAndEmailAccounts {
 		$adUserInput.Text = "$($row.Sam)"
 		try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}
 		$adCtx.Suppress = $false
-		$mismatch = ([bool]"$($row.QueryAddress)".Trim()) -and ("$($row.How)" -eq 'username')
+		# A row the finder built carries EmailMismatch (true only when the email really points elsewhere). A row
+		# without that property is a fail-safe: fall back to the old How-based test, which warns.
+		$hasEm = $null -ne $row.PSObject.Properties['EmailMismatch']
+		$emFlag = if ($hasEm) { [bool]$row.EmailMismatch } else { ("$($row.How)" -eq 'username') }
+		$mismatch = ([bool]"$($row.QueryAddress)".Trim()) -and $emFlag
 		$enteredEmail = if ($mismatch) { "$($row.QueryAddress)" } else { '' }
 		$adCtx.Stamp = @{ Text = "$($row.Sam)"; Sam = "$($row.Sam)"; Name = "$($row.Name)"; EmailMismatch = $mismatch; EnteredEmail = $enteredEmail }
 		if ($adUserStatus) { $adUserStatus.Text = ''; $adUserStatus.Visibility = 'Collapsed' }

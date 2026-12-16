@@ -645,14 +645,17 @@ function Reset-Throughput { $script:TpStart = $null; $script:TpCount = 0; try { 
 # finishes. Pushing a short dispatcher frame runs the message loop once, so the update paints mid-loop.
 $script:UiClock = [System.Diagnostics.Stopwatch]::StartNew()   # 64-bit ms since load; never wraps. The old 32-bit environment tick counter went NEGATIVE ~24.9 days after boot, which froze every throttled pump.
 $script:LastPumpTick = -1000000
+# An optional injectable clock for deterministic tests ONLY. In production it stays $null, so Update-UiNow
+# reads $script:UiClock.ElapsedMilliseconds exactly as before. A test sets it to a scriptblock returning ms.
+$script:ProgressClock = $null
 function Update-UiNow([bool]$Throttle = $false) {
 	# $Throttle skips the pump if we painted very recently, so a fast loop that ticks every item doesn't
 	# push a message frame hundreds of times a second. ~70ms = a smooth ~14 repaints/sec.
 	if ($Throttle) {
-		$now = $script:UiClock.ElapsedMilliseconds
+		$now = if ($script:ProgressClock) { [long](& $script:ProgressClock) } else { $script:UiClock.ElapsedMilliseconds }
 		if (($now - $script:LastPumpTick) -lt 70) { return }
 	}
-	$script:LastPumpTick = $script:UiClock.ElapsedMilliseconds
+	$script:LastPumpTick = if ($script:ProgressClock) { [long](& $script:ProgressClock) } else { $script:UiClock.ElapsedMilliseconds }
 	try {
 		$frame = New-Object System.Windows.Threading.DispatcherFrame
 		[System.Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke(

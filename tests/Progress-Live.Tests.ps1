@@ -18,6 +18,7 @@ $script:UI = [pscustomobject]@{ StatusText = [pscustomobject]@{ Text = '' }; Sta
 $progressBar1 = [pscustomobject]@{ Value = 0 }
 $script:UiClock = [System.Diagnostics.Stopwatch]::StartNew()
 $script:LastPumpTick = -1000000
+$script:ProgressClock = $null   # production default; T5 injects a fake clock for a deterministic throttle
 $script:ProgTarget = 0; $script:TpStart = $null; $script:TpCount = 0
 
 # ---- load the pure helpers from MainGUI.ps1 by AST (never run the file) ----
@@ -30,21 +31,39 @@ foreach ($fn in $ast.FindAll({ param($a) $a -is [System.Management.Automation.La
 }
 foreach ($n in $want) { if (-not $loaded[$n]) { Write-Host "  FAIL  helper $n not found in MainGUI.ps1" -ForegroundColor Red; $script:Fail++ } }
 
-# ================= T5: the clock (real Update-UiNow) =================
-Write-Host "T5 clock / throttle"
+# ================= T5: the clock (real Update-UiNow, deterministic fake clock) =================
+# Drives the REAL Update-UiNow through the injectable $script:ProgressClock so the 70 ms throttle is
+# tested at exact millisecond boundaries - no Start-Sleep, no wall-clock race. This REPLACES the old
+# flaky assert ("an immediate second throttled pump is skipped") that failed on Windows whenever the
+# first real pump happened to take >70 ms.
+Write-Host "T5 clock / throttle (deterministic injectable clock)"
 $src = (Get-Content $mg -Raw) + ((Get-ChildItem (Join-Path $repo 'src') -Filter *.ps1 | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n")
 Assert (-not ($src -match '\[Environment\]::TickCount')) "no [Environment]::TickCount anywhere"
-$script:LastPumpTick = -1000000
-$before = $script:LastPumpTick
-Update-UiNow $true
-$after1 = $script:LastPumpTick
-Assert ($after1 -ne $before) "first throttled pump fires" "last=$after1"
-Update-UiNow $true
-$after2 = $script:LastPumpTick
-Assert ($after2 -eq $after1) "an immediate second throttled pump is skipped" "last=$after2"
-Start-Sleep -Milliseconds 90
-Update-UiNow $true
-Assert ($script:LastPumpTick -ne $after2) "a pump after ~90ms fires again" "last=$($script:LastPumpTick)"
+$savedClock = $script:ProgressClock
+$script:FakeMs = 0
+$script:ProgressClock = { $script:FakeMs }
+try {
+	$script:LastPumpTick = -1000000
+	$before = $script:LastPumpTick
+	Update-UiNow $true
+	Assert ($script:LastPumpTick -ne $before -and $script:LastPumpTick -eq 0) "first throttled pump fires (stamps 0)" "last=$($script:LastPumpTick)"
+	Update-UiNow $true
+	Assert ($script:LastPumpTick -eq 0) "an immediate second throttled pump (same ms) is skipped" "last=$($script:LastPumpTick)"
+	$script:FakeMs = 69
+	Update-UiNow $true
+	Assert ($script:LastPumpTick -eq 0) "a throttled pump at +69 ms is still skipped" "last=$($script:LastPumpTick)"
+	$script:FakeMs = 70
+	Update-UiNow $true
+	Assert ($script:LastPumpTick -eq 70) "a throttled pump at +70 ms fires" "last=$($script:LastPumpTick)"
+	$script:FakeMs = 80
+	Update-UiNow $false
+	Assert ($script:LastPumpTick -eq 80) "an unthrottled pump fires inside the 70 ms window" "last=$($script:LastPumpTick)"
+	$script:FakeMs = 85
+	Update-UiNow
+	Assert ($script:LastPumpTick -eq 85) "a default (no-arg) pump is unthrottled and fires" "last=$($script:LastPumpTick)"
+} finally {
+	$script:ProgressClock = $savedClock   # restore so later tests are unaffected
+}
 
 # ---- from here, record every pump's visible state ----
 $script:PumpLog = [System.Collections.Generic.List[object]]::new()

@@ -30,7 +30,7 @@ $script:LastRecipientRaw = ''
 # Dot-source at THIS (script) scope so the functions are visible to the whole test, not trapped in a helper.
 $mgast = [System.Management.Automation.Language.Parser]::ParseFile($mg, [ref]$null, [ref]$null)
 $s1ast = [System.Management.Automation.Language.Parser]::ParseFile($s1, [ref]$null, [ref]$null)
-$wantMg = 'Update-UiNow','Set-ItemStatusText','Set-ItemStatus','Set-StatusDetail','Set-LoopProgress','Step-Progress','Complete-Progress','Format-DoneText','Get-ThroughputText','Format-TpDuration','Reset-Throughput','Get-StepsPerPerson','Get-TargetProgress','Set-TargetProgress','Clear-TargetProgress'
+$wantMg = 'Update-UiNow','Set-ItemStatusText','Set-ItemStatus','Set-StatusDetail','Set-LoopProgress','Step-Progress','Complete-Progress','Format-DoneText','Get-ThroughputText','Format-TpDuration','Reset-Throughput','Get-StepsPerPerson','Get-TargetProgress','Set-ItemProgress','Complete-ItemProgress','Set-ItemSkipped','Reset-RunProgress','Clear-TargetProgress'
 $wantS1 = 'Get-RecipientCategory','Get-LastRecipientRaw','Get-RecipientTypeName','Get-EmailsFromText','Get-AcceptedDomainList','Test-IsExternalAddress','Test-HarmlessMemberError','Show-PasteMembersDialog','Get-PeoplePrefill','Test-UntouchedPrefill'
 $texts = @()
 foreach ($fn in $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ($wantMg -contains $fn.Name) { $texts += $fn.Extent.Text } }
@@ -134,10 +134,17 @@ function Run-Paste([string]$People, [string]$Targets, [string]$Action, [string]$
 }
 function IdxFirst($log, [string]$needle) { for ($k = 0; $k -lt $log.Count; $k++) { if ($log[$k] -like "*$needle*") { return $k } }; return -1 }
 function Bars($log) { @($log | Where-Object { $_ -like 'pump *' } | ForEach-Object { [int]($_ -split '\|')[-1] }) }
-# B2: the per-target bar values, in order (the number after the last | on each 'tp ' line).
+# B2: the per-person (second) bar values, in order (the number after the last | on each 'tp ' line).
 function Tps($log)  { @($log | Where-Object { $_ -like 'tp *' } | ForEach-Object { [int](($_ -split '\|')[-1]) }) }
 function TpLabels($log) { @($log | Where-Object { $_ -like 'tp *' } | ForEach-Object { ($_ -replace '^tp ', '') -replace '\|[0-9]+$', '' }) }
 function SeqEq($a, $b) { if (@($a).Count -ne @($b).Count) { return $false }; for ($i = 0; $i -lt @($a).Count; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }; return $true }
+# Collapse consecutive duplicate values (the per-person bar legitimately HOLDS at 100 after the last
+# person until the popup - last-pair pump, after-loop pump and Complete-Progress pump all repaint 100).
+function Collapse($seq) { $out = @(); foreach ($v in @($seq)) { if ($out.Count -eq 0 -or $out[-1] -ne $v) { $out += $v } }; return $out }
+# The overall-bar value recorded by the pump immediately BEFORE the first log line matching $needle.
+function BarBefore($log, [string]$needle) { $ix = IdxFirst $log $needle; if ($ix -lt 0) { return -1 }; for ($k = $ix - 1; $k -ge 0; $k--) { if ($log[$k] -like 'pump *') { return [int]($log[$k] -split '\|')[-1] } }; return -1 }
+# For each mocked cmdlet 'start' line, the most recent per-person bar (tp) value seen before it.
+function TpAtStarts($log) { $res = @(); $last = $null; foreach ($line in $log) { if ($line -like 'tp *') { $last = [int](($line -split '\|')[-1]) } elseif ($line -like 'start *') { $res += $last } }; return $res }
 
 $start = Get-Location
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('sps-paste-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -276,43 +283,52 @@ try {
 	$log = Run-Paste 'x@contoso.com' 'm@contoso.com' 'add' 'Mailbox' $types $false $false $false   # signed out, not switching
 	Assert ((IdxFirst $log 'getrecipient ') -lt 0 -and (IdxFirst $log 'start ') -lt 0 -and (IdxFirst $log 'lock') -lt 0 -and (IdxFirst $log 'popup ') -ge 0) "(i) signed out: same refusal (no lookup, no grant, no lock, a notice)"
 
-	# ================= B2: per-target progress bar =================
+	# ================= B2: per-PERSON progress bar (0..100% per person) + overall done/total =================
+	# The second bar now fills per PERSON on the current target (mailbox = 2 steps -> 0,50,100; list/group =
+	# 1 step -> 0,100), hitting 100% for each person before the next resets it to 0. The bar legitimately
+	# HOLDS at 100 after the last person (last-pair pump + after-loop pump + Complete-Progress pump), so the
+	# per-person shape is checked with Collapse (consecutive-duplicate removal); TpAtStarts checks the exact
+	# value at every cmdlet start. These sequence asserts fail on c070c2e (which fills the bar per TARGET).
 	$p3 = "a@contoso.com`nb@contoso.com`nc@contoso.com"   # 3 people
-	# A: mailbox add + remove -> 2 steps per person -> 0,16,33,50,66,83,100
-	Write-Host "B2 mailbox add: per-target bar 0,16,33,50,66,83,100"
-	$types = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
-	$log = Run-Paste $p3 'shared@contoso.com' 'add' 'Mailbox' $types
-	Assert (SeqEq (Tps $log) @(0,16,33,50,66,83,100)) "B2 mailbox add bar = 0,16,33,50,66,83,100" ("tp=" + ((Tps $log) -join ','))
-	Assert (@(TpLabels $log)[0] -like '*shared@contoso.com*') "B2 the per-target label names the target" ("label=" + @(TpLabels $log)[0])
-	Write-Host "B2 mailbox remove: same sequence"
-	$log = Run-Paste $p3 'shared@contoso.com' 'remove' 'Mailbox' $types
-	Assert (SeqEq (Tps $log) @(0,16,33,50,66,83,100)) "B2 mailbox remove bar = 0,16,33,50,66,83,100" ("tp=" + ((Tps $log) -join ','))
-	# B: distribution-list add + remove -> 1 step -> 0,33,66,100
-	Write-Host "B2 distribution-list add/remove: 0,33,66,100"
-	$typesDl = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
-	$log = Run-Paste $p3 'dl@contoso.com' 'add' 'DistributionList' $typesDl
-	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 distribution-list add bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
-	$log = Run-Paste $p3 'dl@contoso.com' 'remove' 'DistributionList' $typesDl
-	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 distribution-list remove bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
-	# group add + remove -> 1 step -> 0,33,66,100
-	Write-Host "B2 Microsoft 365 group add/remove: 0,33,66,100"
-	$typesG = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'grp@contoso.com'=@{Details='GroupMailbox';Type='MailUniversalDistributionGroup'} }
-	$log = Run-Paste $p3 'grp@contoso.com' 'add' 'UnifiedGroup' $typesG
-	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 group add bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
-	$log = Run-Paste $p3 'grp@contoso.com' 'remove' 'UnifiedGroup' $typesG
-	Assert (SeqEq (Tps $log) @(0,33,66,100)) "B2 group remove bar = 0,33,66,100" ("tp=" + ((Tps $log) -join ','))
+	$mbx = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$dl  = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$grp = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'grp@contoso.com'=@{Details='GroupMailbox';Type='MailUniversalDistributionGroup'} }
+	Write-Host "B2 per person: shared mailbox 3 people add/remove -> 0,50,100 x3"
+	foreach ($act in 'add','remove') {
+		$log = Run-Paste $p3 'shared@contoso.com' $act 'Mailbox' $mbx
+		Assert (SeqEq (Collapse (Tps $log)) @(0,50,100,0,50,100,0,50,100)) "B2 mailbox $act per-person bar = 0,50,100 x3" ("tp=" + ((Tps $log) -join ','))
+		Assert (SeqEq (TpAtStarts $log) @(0,50,0,50,0,50)) "B2 mailbox ${act}: bar at each cmdlet start = 0 (Full Access), 50 (Send As)" ("starts=" + ((TpAtStarts $log) -join ','))
+		Assert (@(TpLabels $log)[0] -like '*shared@contoso.com*') "B2 mailbox ${act}: the per-person label names the target"
+	}
+	Write-Host "B2 per person: distribution list + Microsoft 365 group 3 people add/remove -> 0,100 x3"
+	foreach ($case in @(@{T='dl@contoso.com';K='DistributionList';Ty=$dl}, @{T='grp@contoso.com';K='UnifiedGroup';Ty=$grp})) {
+		foreach ($act in 'add','remove') {
+			$log = Run-Paste $p3 $case.T $act $case.K $case.Ty
+			Assert (SeqEq (Collapse (Tps $log)) @(0,100,0,100,0,100)) "B2 $($case.K) $act per-person bar = 0,100 x3" ("tp=" + ((Tps $log) -join ','))
+			Assert (SeqEq (TpAtStarts $log) @(0,0,0)) "B2 $($case.K) ${act}: bar at each member start = 0" ("starts=" + ((TpAtStarts $log) -join ','))
+		}
+	}
+	# each person ends at 100 before the next starts; the run's last tp is 100 (held to the popup)
+	Write-Host "B2 each person ends at 100 before the next starts; run ends at 100"
+	$log = Run-Paste $p3 'shared@contoso.com' 'add' 'Mailbox' $mbx
+	$tps = Tps $log
+	$ends = @(); for ($k=1; $k -lt $tps.Count; $k++) { if ($tps[$k] -eq 0 -and $tps[$k-1] -ne 0) { $ends += $tps[$k-1] } }; $ends += $tps[-1]
+	Assert (@($ends | Where-Object { $_ -ne 100 }).Count -eq 0) "B2 every person's last bar value is 100 before the next 0" ("ends=" + ($ends -join ','))
+	Assert ($tps[-1] -eq 100) "B2 the run's last second-bar value is 100"
+	# exactly one mid (50) pump per shared-mailbox pair (L24: at most one extra pump per mailbox pair)
+	Assert (@($tps | Where-Object { $_ -eq 50 }).Count -eq 3) "B2 one mid (50%) pump per mailbox pair, no more" ("fifties=" + (@($tps | Where-Object { $_ -eq 50 }).Count))
 
-	# two targets: the bar resets to 0 for the second and still ends at 100; it never goes down WITHIN a target
-	Write-Host "B2 two mailbox targets: resets to 0 for the second, ends at 100"
+	# two mailbox targets: each person is 0,50,100; the bar resets to 0 for every new person (and new target)
+	Write-Host "B2 two mailbox targets: 0,50,100 per person across both"
 	$types2 = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'b@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'c@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 's1@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'}; 's2@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
 	$log = Run-Paste $p3 "s1@contoso.com`ns2@contoso.com" 'add' 'Mailbox' $types2
 	$tps = Tps $log
-	Assert (SeqEq $tps @(0,16,33,50,66,83,100,0,16,33,50,66,83,100)) "B2 two targets: 0..100 then 0..100" ("tp=" + ($tps -join ','))
+	Assert (SeqEq (Collapse $tps) @(0,50,100,0,50,100,0,50,100,0,50,100,0,50,100,0,50,100)) "B2 two targets: 0,50,100 per person x6" ("tp=" + ($tps -join ','))
 	$lbls = @(TpLabels $log)
 	Assert ($lbls[0] -like '*s1@contoso.com*' -and $lbls[-1] -like '*s2@contoso.com*') "B2 each target's label names its own target"
-	# the per-target bar never decreases WITHIN one target (the reset only happens at a target boundary, back to 0)
+	# within a person the bar never decreases (the only drop is a reset to 0 at the next person/target)
 	$downWithin = $false; for ($k=1; $k -lt $tps.Count; $k++) { if ($tps[$k] -lt $tps[$k-1] -and $tps[$k] -ne 0) { $downWithin = $true } }
-	Assert (-not $downWithin) "B2 within a target the bar never drops (only a boundary reset to 0)"
+	Assert (-not $downWithin) "B2 within a person the bar never drops (only a boundary reset to 0)"
 
 	# a mailbox pair whose FIRST step fails: no mid-pair value for that pair; target still ends at 100
 	Write-Host "B2 mailbox first-step failure: no mid value, ends 100"
@@ -320,20 +336,79 @@ try {
 	$script:FailCmd = 'Add-MailboxPermission'; $script:FailMsg = 'nope'
 	$log = Run-Paste 'a@contoso.com' 'shared@contoso.com' 'add' 'Mailbox' $typesF
 	$script:FailCmd = ''; $script:FailMsg = ''
-	Assert (SeqEq (Tps $log) @(0,100)) "B2 first-step failure: only 0 then 100 (no 50 mid value)" ("tp=" + ((Tps $log) -join ','))
+	Assert (SeqEq (Collapse (Tps $log)) @(0,100)) "B2 first-step failure: only 0 then 100 (no 50 mid value)" ("tp=" + ((Tps $log) -join ','))
 
 	# an unknown target shows a 'Skipped' label at a full bar
 	Write-Host "B2 unknown target: 'Skipped ...' at 100"
 	$typesU = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'nope@contoso.com'='UNKNOWN' }
 	$log = Run-Paste 'a@contoso.com' 'nope@contoso.com' 'add' 'Mailbox' $typesU
-	Assert (SeqEq (Tps $log) @(100)) "B2 unknown target: one tp entry at 100" ("tp=" + ((Tps $log) -join ','))
+	Assert (SeqEq (Collapse (Tps $log)) @(100)) "B2 unknown target: the per-person bar is 100 (skipped)" ("tp=" + ((Tps $log) -join ','))
 	Assert (@(TpLabels $log)[0] -like 'Skipped nope@contoso.com*') "B2 unknown target: label says 'Skipped <target>'" ("label=" + @(TpLabels $log)[0])
 
-	# new pumps are bounded: extra pumps beyond one-per-pair <= mailbox pairs + targets (3x1 mailbox: 3+1=4)
-	Write-Host "B2 new pumps bounded by mailbox-pairs + targets"
-	$log = Run-Paste $p3 'shared@contoso.com' 'add' 'Mailbox' $types
-	$tpCount = (Tps $log).Count; $pairs = 3; $mailboxPairs = 3; $tgts = 1
-	Assert (($tpCount - $pairs) -le ($mailboxPairs + $tgts)) "B2 (tp - pairs) <= mailboxPairs + targets" "tp=$tpCount pairs=$pairs"
+	# ---- overall bar: 12 at the first cmdlet start, 100 after the last pair (before unlock), non-decreasing ----
+	Write-Host "B2 overall bar: 12 at first start, 100 before unlock, non-decreasing"
+	$log = Run-Paste $p3 'dl@contoso.com' 'add' 'DistributionList' $dl
+	Assert ((BarBefore $log 'start ') -eq 12) "B2 overall bar is 12 at the first cmdlet start" ("bar=" + (BarBefore $log 'start '))
+	Assert ((BarBefore $log 'unlock') -eq 100) "B2 overall bar is 100 before unlock (end of run)" ("bar=" + (BarBefore $log 'unlock'))
+	$obars = Bars $log; $omono = $true; for ($k=1; $k -lt $obars.Count; $k++) { if ($obars[$k] -lt $obars[$k-1]) { $omono = $false } }
+	Assert $omono "B2 overall bar never goes backward" ("bars=" + ($obars -join ','))
+	Write-Host "B2 overall bar: 1 person x 1 list goes 12 -> 100"
+	$dl1 = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste 'a@contoso.com' 'dl@contoso.com' 'add' 'DistributionList' $dl1
+	Assert ((BarBefore $log 'start ') -eq 12 -and (BarBefore $log 'unlock') -eq 100) "B2 1x1: overall 12 at the start, 100 at the end"
+	Write-Host "B2 overall bar still ends at 100 with a failing member and with an external skip"
+	$dlBad = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'bad@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste "a@contoso.com`nbad@contoso.com" 'dl@contoso.com' 'add' 'DistributionList' $dlBad
+	Assert ((Collapse (Tps $log))[-1] -eq 100 -and (BarBefore $log 'unlock') -eq 100) "B2 a failing member still ends both bars at 100"
+	$extTypes = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'ext@partner.co'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }
+	$log = Run-Paste "a@contoso.com`next@partner.co" 'shared@contoso.com' 'add' 'Mailbox' $extTypes $false   # No to bring-in -> external skipped
+	Assert ((Collapse (Tps $log))[-1] -eq 100 -and (BarBefore $log 'unlock') -eq 100) "B2 an external skip still ends both bars at 100"
+	Write-Host "B2 overall bar: an unknown-type target advances it by its member share"
+	$twoT = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'nope@contoso.com'='UNKNOWN'; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste 'a@contoso.com' "nope@contoso.com`ndl@contoso.com" 'add' 'DistributionList' $twoT
+	Assert ((BarBefore $log 'start ') -eq 56) "B2 unknown target advances overall by its members (12+88*1/2=56 before the good target's work)" ("bar=" + (BarBefore $log 'start '))
+	Assert ((BarBefore $log 'unlock') -eq 100) "B2 after the unknown target the good target still ends overall at 100"
+
+	# ---- early exits: swap "go back" and a throw both idle the strip; a pre-lock return leaves it be ----
+	Write-Host "B2 early exit: swap 'go back' -> overall 0, second bar hidden, status 'Ready', no popup"
+	$swapTypes = @{ 'listish@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	$log = Run-Paste 'listish@contoso.com' 'dl@contoso.com' 'add' 'DistributionList' $swapTypes $true   # Confirm=true -> swap go back
+	Assert ((IdxFirst $log 'lock') -ge 0 -and (IdxFirst $log 'unlock') -ge 0) "B2 swap go-back: locked then unlocked"
+	Assert ([int]$progressBar1.Value -eq 0) "B2 swap go-back: overall bar reset to 0" ("bar=" + [int]$progressBar1.Value)
+	Assert ("$($script:UI.TargetPanel.Visibility)" -eq 'Hidden') "B2 swap go-back: second bar hidden"
+	Assert ("$($script:UI.StatusText.Text)" -eq 'Ready') "B2 swap go-back: left status is 'Ready'"
+	Assert ((IdxFirst $log 'popup ') -lt 0) "B2 swap go-back: no result popup"
+	Write-Host "B2 early exit: a throw past the per-pair catch -> same idle state, no popup"
+	$thrTypes = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'dl@contoso.com'=@{Details='MailUniversalDistributionGroup';Type='MailUniversalDistributionGroup'} }
+	function Complete-ItemProgress { throw 'boom-escape-pair' }   # pair-end helper, OUTSIDE the per-pair catch
+	$log = Run-Paste 'a@contoso.com' 'dl@contoso.com' 'add' 'DistributionList' $thrTypes
+	. ([scriptblock]::Create(($mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Complete-ItemProgress' }, $false))[0].Extent.Text))   # restore the real one
+	Assert ((IdxFirst $log 'threw ') -ge 0) "B2 throw: the exception propagated out (cleanup still ran)"
+	Assert ([int]$progressBar1.Value -eq 0) "B2 throw: overall bar reset to 0"
+	Assert ("$($script:UI.TargetPanel.Visibility)" -eq 'Hidden') "B2 throw: second bar hidden"
+	Assert ("$($script:UI.StatusText.Text)" -eq 'Ready') "B2 throw: left status is 'Ready'"
+	Assert ((IdxFirst $log 'popup ') -lt 0) "B2 throw: no result popup"
+	Write-Host "B2 early exit: a pre-lock return (no targets) never locks or resets the strip"
+	$log = Run-Paste 'a@contoso.com' '' 'add' 'DistributionList' @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'} }
+	Assert ((IdxFirst $log 'lock') -lt 0) "B2 no targets: never locked (returned before the lock)"
+	Assert ((Tps $log).Count -eq 0) "B2 no targets: the second bar was never shown"
+	Assert ((IdxFirst $log 'popup Nothing to do') -ge 0) "B2 no targets: the 'Nothing to do' notice shows"
+
+	# ---- item-done: exactly one unthrottled Update-UiNow, no sleep/hold, leaves the bar at 100 ----
+	Write-Host "B2 item-done: one pump to 100, no sleep, no hold variables"
+	$cipText = ($mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Complete-ItemProgress' }, $false))[0].Extent.Text
+	Assert ((([regex]::Matches($cipText, 'Update-UiNow')).Count) -eq 1) "B2 Complete-ItemProgress calls Update-UiNow exactly once"
+	Assert ($cipText -notmatch 'Start-Sleep' -and $cipText -notmatch 'PushFrame' -and $cipText -notmatch 'DispatcherTimer' -and $cipText -notmatch 'while' -and $cipText -notmatch '\bfor\b') "B2 Complete-ItemProgress has no sleep/wait/loop"
+	$script:sleepCalled = $false
+	$script:Log = [System.Collections.Generic.List[string]]::new()   # isolate this direct unit call
+	$script:UI.TargetProgress.Value = 0; $script:UI.TargetPanel.Visibility = 'Hidden'
+	function Start-Sleep { param($Milliseconds, $Seconds) $script:sleepCalled = $true }
+	Complete-ItemProgress 'x@contoso.com' 'distribution list' 1
+	Remove-Item function:Start-Sleep -ErrorAction SilentlyContinue
+	Assert (-not $script:sleepCalled) "B2 Complete-ItemProgress never calls Start-Sleep"
+	Assert ([int]$script:UI.TargetProgress.Value -eq 100) "B2 Complete-ItemProgress leaves the second bar at 100"
+	$allSrc = (Get-Content $mg -Raw) + (@(Get-ChildItem (Join-Path $repo 'src') -Filter *.ps1 | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n")
+	Assert ($allSrc -notmatch 'ItemDoneHoldMs' -and $allSrc -notmatch 'ItemDoneHoldBudgetMs' -and $allSrc -notmatch 'HoldBudget') "B2 no item-done hold/budget variables exist anywhere"
 
 	# Get-TargetProgress is pure: 4 people x 1 step -> 0,25,50,75,100 and the Floor rule (2 of 3 = 66)
 	Write-Host "B2 Get-TargetProgress units"
@@ -343,22 +418,36 @@ try {
 	Assert ((Get-StepsPerPerson 'Mailbox') -eq 2 -and (Get-StepsPerPerson 'DistributionList') -eq 1 -and (Get-StepsPerPerson 'UnifiedGroup') -eq 1) "B2 Get-StepsPerPerson: mailbox 2, else 1"
 	Assert ((Get-TargetProgress 3 2 9 9).Percent -eq 100) "B2 Get-TargetProgress caps at 100 when over-counted"
 
-	# the progress functions never log a name, sleep, use a timer, or set an indeterminate bar
-	Write-Host "B2 progress functions stay silent + synchronous"
+	# the NEW progress helpers never log a name, sleep, use a timer, or set an indeterminate bar
+	Write-Host "B2 the new progress helpers stay silent + synchronous"
 	$progTexts = ''
-	foreach ($fn in $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ('Get-TargetProgress','Set-TargetProgress','Clear-TargetProgress','Get-StepsPerPerson' -contains $fn.Name) { $progTexts += "`n" + $fn.Extent.Text } }
-	Assert ($progTexts -notmatch 'Write-Host' -and $progTexts -notmatch 'Write-Output' -and $progTexts -notmatch 'Start-Sleep' -and $progTexts -notmatch 'Set-ItemStatus') "B2 progress fns: no Write-Host/Output/Sleep/Set-ItemStatus"
-	Assert ($progTexts -notmatch 'DispatcherTimer' -and $progTexts -notmatch 'IsIndeterminate') "B2 progress fns: no timer, no indeterminate bar"
+	foreach ($fn in $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { if ('Get-TargetProgress','Set-ItemProgress','Complete-ItemProgress','Set-ItemSkipped','Reset-RunProgress','Clear-TargetProgress','Get-StepsPerPerson' -contains $fn.Name) { $progTexts += "`n" + $fn.Extent.Text } }
+	Assert ($progTexts -notmatch 'Write-Host' -and $progTexts -notmatch 'Write-Output' -and $progTexts -notmatch 'Write-Warning' -and $progTexts -notmatch 'Write-Verbose' -and $progTexts -notmatch 'Write-Information' -and $progTexts -notmatch 'Start-Sleep') "B2 progress helpers: no Write-*/Start-Sleep"
+	Assert ($progTexts -notmatch 'DispatcherTimer' -and $progTexts -notmatch 'IsIndeterminate') "B2 progress helpers: no timer, no indeterminate bar"
+	# each new helper's catch blocks print nothing (AST: no Write-* inside any catch clause)
+	$catchClean = $true
+	foreach ($fn in $mgast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+		if ('Set-ItemProgress','Complete-ItemProgress','Set-ItemSkipped','Reset-RunProgress' -notcontains $fn.Name) { continue }
+		foreach ($cc in $fn.FindAll({ param($a) $a -is [System.Management.Automation.Language.CatchClauseAst] }, $true)) {
+			foreach ($cmd in $cc.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+				if ($cmd.GetCommandName() -like 'Write-*') { $catchClean = $false }
+			}
+		}
+	}
+	Assert $catchClean "B2 the new helpers' catch blocks contain no Write-* calls"
+	# Set-TargetProgress is gone (per-person replaced per-target): no definition, no caller anywhere
+	$srcAll = (Get-Content $mg -Raw) + (@(Get-ChildItem (Join-Path $repo 'src') -Filter *.ps1 | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n")
+	Assert ($srcAll -notmatch 'Set-TargetProgress') "B2 Set-TargetProgress removed from MainGUI + src (no definition, no caller)"
 
-	# the setters swallow a throwing control: Set-TargetProgress / Clear-TargetProgress never throw out
-	Write-Host "B2 a throwing target control doesn't escape the setters"
+	# the new setters swallow a throwing control: they never throw out of a run
+	Write-Host "B2 a throwing target control doesn't escape the new setters"
 	$savedLabel = $script:UI.TargetLabel
 	$throwLabel = [pscustomobject]@{}; $throwLabel | Add-Member -MemberType ScriptProperty -Name Text -Value { 'x' } -SecondValue { throw 'boom setting label' }
 	$script:UI.TargetLabel = $throwLabel
 	$threw = $false
-	try { Set-TargetProgress 'x@contoso.com' 'shared mailbox' 3 2 1 1; Clear-TargetProgress } catch { $threw = $true }
+	try { Set-ItemProgress 'x@contoso.com' 'shared mailbox' 2 1; Complete-ItemProgress 'x@contoso.com' 'shared mailbox' 2; Set-ItemSkipped 'x@contoso.com'; Reset-RunProgress } catch { $threw = $true }
 	$script:UI.TargetLabel = $savedLabel
-	Assert (-not $threw) "B2 a throwing TargetLabel setter is swallowed inside Set-/Clear-TargetProgress"
+	Assert (-not $threw) "B2 a throwing TargetLabel setter is swallowed inside the new helpers"
 	# and a full run with a throwing control still completes the grants (setters never break the loop)
 	$throwLabel2 = [pscustomobject]@{}; $throwLabel2 | Add-Member -MemberType ScriptProperty -Name Text -Value { 'x' } -SecondValue { throw 'boom' }
 	$typesT = @{ 'a@contoso.com'=@{Details='UserMailbox';Type='UserMailbox'}; 'shared@contoso.com'=@{Details='SharedMailbox';Type='UserMailbox'} }

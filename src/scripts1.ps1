@@ -1050,14 +1050,8 @@ $rightsBlock
 				Write-Host "Skipping target $ti of $nt - couldn't determine its type (not a mailbox / list / group)." -ForegroundColor Yellow
 				$lines.Add("$target - skipped (not a mailbox, list, or group)")
 				$counts.targetsSkipped++
-				$pi += $members.Count; Set-LoopProgress $pi $ptot 12 95   # keep the bar accurate past a skipped target
-				# B2: show the skip on the per-target bar (full, with a plain label), then one pump.
-				try {
-					$tl = $script:UI.TargetLabel;    if ($tl) { $tl.Text = "Skipped $target (not a mailbox, list or group)" }
-					$td = $script:UI.TargetDetail;   if ($td) { $td.Text = '' }
-					$tpb = $script:UI.TargetProgress; if ($tpb) { $tpb.Value = 100; $tpb.Visibility = 'Visible' }
-					$pan = $script:UI.TargetPanel;   if ($pan) { $pan.Visibility = 'Visible' }
-				} catch {}
+				$pi += $members.Count; Set-LoopProgress $pi $ptot 12 100   # keep the overall bar accurate past a skipped target
+				Set-ItemSkipped $target   # B2: show the skip on the per-person bar (full, plain label)
 				Update-UiNow
 				continue
 			}
@@ -1077,11 +1071,11 @@ $rightsBlock
 				$pairParts = [System.Collections.Generic.List[string]]::new()
 				try {
 					$s0 = $pairSw.ElapsedMilliseconds
-					Set-LoopProgress $pi $ptot 12 95
+					Set-LoopProgress ($pi - 1) $ptot 12 100
 					$tp = Get-ThroughputText ($pi - 1) $ptot
 					Set-StatusDetail ("$pi of $ptot" + $(if ($tp) { " · $tp" } else { '' }))
-					# B2: set the per-target bar BEFORE Set-ItemStatus, so its one pump paints both bars.
-					Set-TargetProgress $target $typeName $tPeople $tS $tPairsDone 0
+					# B2: start this person's bar at 0 BEFORE Set-ItemStatus, so its one pump paints both bars.
+					Set-ItemProgress $target $typeName $tS 0
 					Set-ItemStatus "$verbNow ($pi of $ptot)"
 					$pairScreen += ($pairSw.ElapsedMilliseconds - $s0)
 					# Build this pair's steps (name + the blocking call). External pre-checks that decide a
@@ -1136,9 +1130,10 @@ $rightsBlock
 						}
 						finally { $pairParts.Add("$($st.Name) $($pairSw.ElapsedMilliseconds - $c0) ms") }
 						if ($stepFailed) { break }
-						# B2: a step finished and another remains in this pair - advance the per-target bar.
+						# B2: a step finished and another remains in this pair - advance this person's bar (one
+						# extra unthrottled pump per shared-mailbox pair, so the 50% is actually painted).
 						$stepIdx++
-						if ($stepIdx -lt $steps.Count) { Set-TargetProgress $target $typeName $tPeople $tS $tPairsDone $stepIdx; Update-UiNow $true }
+						if ($stepIdx -lt $steps.Count) { Set-ItemProgress $target $typeName $tS $stepIdx; Update-UiNow }
 					}
 					if ($failN) {
 						$word = if ($isRemove) { 'removed' } else { 'granted' }
@@ -1165,10 +1160,11 @@ $rightsBlock
 					try { Write-Host ("timing: pair $pi of $ptot | " + ((@($pairParts) + "screen $pairScreen ms") -join ' | ')) } catch {}
 				}
 				$tPairsDone++   # B2: this pair is finished (any unrun steps of a broken pair are counted here)
+				# B2: pair end (reached for done, failed, skipped and no-op) - overall counts this pair as
+				# done; the second bar fills to 100% with one unthrottled pump, then the next person resets it.
+				Set-LoopProgress $pi $ptot 12 100
+				Complete-ItemProgress $target $typeName $tS
 			}
-			# B2: this target is finished - fill its bar and paint once.
-			Set-TargetProgress $target $typeName $tPeople $tS $tPeople 0
-			Update-UiNow
 			# Name the actual addresses under each target (not just counts) so it's clear WHAT
 			# was added/removed where. Indented one level under the target header.
 			$detail = @()
@@ -1183,9 +1179,17 @@ $rightsBlock
 			Write-Host "target $ti of $nt ($typeName): $doneWord $($addedM.Count), $noopWord $($noopM.Count), skipped $($skipM.Count), failed $($failM.Count)" -ForegroundColor Cyan
 		}
 		$result.Counts = $counts; $result.Lines = $lines; $result.AnyFailed = $anyFailed; $result.TargetCount = $targets.Count
-		Set-LoopProgress $ptot $ptot 12 95
+		Set-LoopProgress $ptot $ptot 12 100
+		Update-UiNow
 		$runFinished = $true
-		} finally { Unlock-ScriptWindow; try { Clear-TargetProgress } catch {} }   # every exit (swap return, throw, normal end) unlocks + hides the per-target bar
+		} finally {
+			Unlock-ScriptWindow
+			# A normal finish keeps both bars at 100 until the caller's Complete-Progress /
+			# popup / reset. Only an exit AFTER locking that did NOT finish (swap "go back", a throw) idles
+			# the strip: left line to a plain "Ready" (never "Adding..."/"Removing..."), overall bar 0,
+			# detail cleared, second bar hidden. Reset-RunProgress never sets 100%.
+			if (-not $runFinished) { Set-ItemStatusText 'Ready'; Reset-RunProgress }
+		}
 		if ($runFinished) { $win.Close() }
 	}.GetNewClosure())
 

@@ -723,19 +723,23 @@ function Convert-M365ToDistList($Rec, [bool]$MoveAddr, [string]$RenameBase) {
 	$members = @(Get-UnifiedGroupLinks -Identity $addr -LinkType Members -ResultSize Unlimited -ErrorAction Stop | Select-Object -ExpandProperty PrimarySmtpAddress)
 	$owners  = @(Get-UnifiedGroupLinks -Identity $addr -LinkType Owners -ResultSize Unlimited -ErrorAction Stop | Select-Object -ExpandProperty PrimarySmtpAddress)
 	$fails = 0
+	Step-SubProgress 2 8   # read the old item's members + owners (first-part step 2 of 4)
 	if ($MoveAddr) {
 		$restore = Move-ConvAddressAway $Rec 'Microsoft 365 group' $RenameBase
+		Step-SubProgress 3 8   # moved the address away (first-part step 3)
 		try { $new = Invoke-ConvCreate { New-DistributionGroup -Name "$($Rec.DisplayName)" -DisplayName "$($Rec.DisplayName)" -Alias $alias -PrimarySmtpAddress $addr -ErrorAction Stop } $addr }
 		catch { $orig = "$($_.Exception.Message)"; if (-not (Restore-ConvAddress $restore)) { throw "ADDRESS NOT RESTORED - $($restore.Addr) may now be on neither item; check $($restore.OldAddr) in the admin center. (Create error: $orig)" }; throw $orig }
 		Add-ConvX500 'distribution list' $new.Identity $legacy
 	} else {
+		Step-SubProgress 3 8   # not moving the address; that step is done
 		$new = New-DistributionGroup -Name "$alias-New" -ErrorAction Stop
 	}
-	$cN = @($members).Count; $ci = 0
-	Step-SubProgress 1 2   # lookup + read + create done (first half of this conversion)
+	Step-SubProgress 4 8   # created the new item (end of the first part)
+	$cN = @($members).Count + $(if (@($owners).Count) { 1 } else { 0 }); $ci = 0
 	foreach ($m in $members) { try { Add-DistributionGroupMember -Identity $new.Identity -Member $m -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $m : $($_.Exception.Message)" -ForegroundColor Yellow }
-		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 } }   # each member copied (failures count too)
-	if ($owners.Count) { try { Set-DistributionGroup -Identity $new.Identity -ManagedBy $owners -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't set owners: $($_.Exception.Message)" -ForegroundColor Yellow } }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 } }   # each member copied (failures count too)
+	if ($owners.Count) { try { Set-DistributionGroup -Identity $new.Identity -ManagedBy $owners -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't set owners: $($_.Exception.Message)" -ForegroundColor Yellow }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 } }   # the owners assignment counts as one copy
 	return $fails
 }
 
@@ -747,18 +751,21 @@ function Convert-SharedToDistList($Rec, [bool]$MoveAddr, [string]$RenameBase) {
 	$sa = @(Get-RecipientPermission -Identity $addr -ErrorAction Stop | Where-Object { $_.AccessRights -contains 'SendAs' -and $_.Trustee -notlike 'NT AUTHORITY*' } | Select-Object -ExpandProperty Trustee)
 	$people = @(@($fa) + @($sa) | Where-Object { "$_".Trim() } | Select-Object -Unique)
 	$fails = 0
+	Step-SubProgress 2 8   # read the Full Access + Send As people (first-part step 2 of 4)
 	if ($MoveAddr) {
 		$restore = Move-ConvAddressAway $Rec 'shared mailbox' $RenameBase
+		Step-SubProgress 3 8   # moved the address away (first-part step 3)
 		try { $new = Invoke-ConvCreate { New-DistributionGroup -Name "$($Rec.DisplayName)" -DisplayName "$($Rec.DisplayName)" -Alias $alias -PrimarySmtpAddress $addr -ErrorAction Stop } $addr }
 		catch { $orig = "$($_.Exception.Message)"; if (-not (Restore-ConvAddress $restore)) { throw "ADDRESS NOT RESTORED - $($restore.Addr) may now be on neither item; check $($restore.OldAddr) in the admin center. (Create error: $orig)" }; throw $orig }
 		Add-ConvX500 'distribution list' $new.Identity $legacy
 	} else {
+		Step-SubProgress 3 8   # not moving the address; that step is done
 		$new = New-DistributionGroup -Name "$alias-New" -ErrorAction Stop
 	}
+	Step-SubProgress 4 8   # created the new item (end of the first part)
 	$cN = @($people).Count; $ci = 0
-	Step-SubProgress 1 2   # lookup + read + create done (first half of this conversion)
 	foreach ($p in $people) { try { Add-DistributionGroupMember -Identity $new.Identity -Member $p -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $p : $($_.Exception.Message)" -ForegroundColor Yellow }
-		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 } }   # each person copied (failures count too)
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 } }   # each person copied (failures count too)
 	return $fails
 }
 
@@ -773,23 +780,28 @@ function Convert-DistListToM365($Rec, [bool]$MoveAddr, [string]$RenameBase) {
 	$usedAdmin = $false
 	if (-not $ownerAddrs.Count) { $me = Get-ConvAdminUpn; if ($me) { $ownerAddrs = @($me); $usedAdmin = $true } }
 	$fails = 0
+	Step-SubProgress 2 8   # read the list, its members + owners (first-part step 2 of 4)
 	if ($MoveAddr) {
 		$restore = Move-ConvAddressAway $Rec 'distribution list' $RenameBase
+		Step-SubProgress 3 8   # moved the address away (first-part step 3)
 		try { $new = Invoke-ConvCreate { New-UnifiedGroup -DisplayName "$($Rec.DisplayName)" -Alias $alias -PrimarySmtpAddress $addr -AccessType Private -ErrorAction Stop } $addr }
 		catch { $orig = "$($_.Exception.Message)"; if (-not (Restore-ConvAddress $restore)) { throw "ADDRESS NOT RESTORED - $($restore.Addr) may now be on neither item; check $($restore.OldAddr) in the admin center. (Create error: $orig)" }; throw $orig }
 		$newId = $addr
 		Add-ConvX500 'Microsoft 365 group' $newId $legacy
 	} else {
+		Step-SubProgress 3 8   # not moving the address; that step is done
 		$new = New-UnifiedGroup -DisplayName "$($Rec.DisplayName)" -Alias "$alias-New" -AccessType Private -ErrorAction Stop
 		$newId = "$($new.PrimarySmtpAddress)"
 	}
-	$cN = @($people).Count; $ci = 0
-	Step-SubProgress 1 2   # lookup + read + create done (first half of this conversion)
+	Step-SubProgress 4 8   # created the new item (end of the first part)
+	$cN = @($people).Count + @($ownerAddrs).Count + @($people).Count; $ci = 0
 	foreach ($m in $people) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Members -Links $m -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $m : $($_.Exception.Message)" -ForegroundColor Yellow }
-		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 } }   # each member copied (failures count too)
-	foreach ($o in $ownerAddrs) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Owners -Links $o -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't set owner $o : $($_.Exception.Message)" -ForegroundColor Yellow } }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 } }   # each member copied (failures count too)
+	foreach ($o in $ownerAddrs) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Owners -Links $o -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't set owner $o : $($_.Exception.Message)" -ForegroundColor Yellow }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 } }   # each owner copied
 	try { Set-UnifiedGroup -Identity $newId -AutoSubscribeNewMembers:$true -ErrorAction Stop } catch {}
-	foreach ($m in $people) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Subscribers -Links $m -ErrorAction SilentlyContinue } catch {} }
+	foreach ($m in $people) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Subscribers -Links $m -ErrorAction SilentlyContinue } catch {}
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 } }   # each subscriber copied
 	if ($usedAdmin) { $script:ConvNote = "The old list had no owner, so you were set as the owner of $addr." }
 	return $fails
 }
@@ -800,14 +812,18 @@ function Convert-DistListToShared($Rec, [bool]$MoveAddr, [bool]$SendAs, [string]
 	$legacy = "$($Rec.LegacyExchangeDN)"
 	$members = @(Expand-ConvListMembers $addr)
 	$fails = 0
+	Step-SubProgress 2 8   # read the old list's members (first-part step 2 of 4)
 	if ($MoveAddr) {
 		$restore = Move-ConvAddressAway $Rec 'distribution list' $RenameBase
+		Step-SubProgress 3 8   # moved the address away (first-part step 3)
 		try { $new = Invoke-ConvCreate { New-Mailbox -Shared -Name "$($Rec.DisplayName)" -DisplayName "$($Rec.DisplayName)" -Alias $alias -PrimarySmtpAddress $addr -ErrorAction Stop } $addr }
 		catch { $orig = "$($_.Exception.Message)"; if (-not (Restore-ConvAddress $restore)) { throw "ADDRESS NOT RESTORED - $($restore.Addr) may now be on neither item; check $($restore.OldAddr) in the admin center. (Create error: $orig)" }; throw $orig }
 		Add-ConvX500 'shared mailbox' $new.Identity $legacy
 	} else {
+		Step-SubProgress 3 8   # not moving the address; that step is done
 		$new = New-Mailbox -Shared -Name "$alias-New" -DisplayName "$($Rec.DisplayName)" -Alias "$alias-New" -ErrorAction Stop
 	}
+	Step-SubProgress 4 8   # created the new shared mailbox (end of the first part; the wait below is not a step)
 	# Wait for the new mailbox to show up before granting access.
 	$mbx = $null; $deadline = (Get-Date).AddMinutes(2)
 	while ((Get-Date) -lt $deadline) {
@@ -818,7 +834,6 @@ function Convert-DistListToShared($Rec, [bool]$MoveAddr, [bool]$SendAs, [string]
 	}
 	$target = if ($mbx) { "$($mbx.Identity)" } else { "$($new.Identity)" }
 	$cN = @($members).Count; $ci = 0
-	Step-SubProgress 1 2   # lookup + read + create (+ the existing wait) done (first half of this conversion)
 	foreach ($m in $members) {
 		$rtd = "$($m.RecipientTypeDetails)"
 		$who = "$($m.PrimarySmtpAddress)"
@@ -830,7 +845,7 @@ function Convert-DistListToShared($Rec, [bool]$MoveAddr, [bool]$SendAs, [string]
 		} else {
 			Write-Host "  skipped $who - a $(Get-RecipientTypeName $rtd) can't open a mailbox." -ForegroundColor Yellow
 		}
-		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 }   # each person's access copied (failures/skips count too)
+		$ci++; if ($cN -gt 0) { Step-SubProgress (4 + 4 * $ci / $cN) 8 }   # each person's access copied (failures/skips count too)
 	}
 	return $fails
 }
@@ -862,6 +877,9 @@ function Convert-ConvOne([string]$Address, [string]$From, [string]$To, [bool]$Mo
 		if (-not $taken) { try { $taken = Get-Recipient -Identity $base -ErrorAction Stop | Select-Object -First 1 } catch {} }
 		if ($taken -and ("$($taken.ExchangeObjectId)" -ne "$($rec.ExchangeObjectId)")) { return @{ Status = 'skipped'; Reason = "an item named $base already exists." } }
 	}
+	# First-part step 1 of 4: the source lookup + validation (incl. the rename pre-check above) is done.
+	# Steps 2-4 (read, move, create) and the per-person copies run inside the Convert-* function below.
+	Step-SubProgress 1 8
 	try {
 		$fails = switch ("$From|$To") {
 			'Microsoft 365 group|distribution list' { Convert-M365ToDistList $rec $MoveAddr $RenameBase }

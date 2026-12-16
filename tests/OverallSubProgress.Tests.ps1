@@ -170,15 +170,31 @@ function SubTotals($fnAst) {
 	$calls = $fnAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Step-SubProgress' }, $true)
 	@($calls | ForEach-Object { $els = $_.CommandElements; if ($els.Count -ge 3) { "$($els[2].Extent.Text)" } })
 }
+function SubUnitsAscending($fnAst) {
+	# test f ORDER check: literal-number Units args (1st arg) must be non-decreasing in SOURCE order,
+	# proving each Step-SubProgress is laid out after the step it counts. Non-literal args (fractions
+	# like "4 + 4 * $ci / $cN", or "$SubBase + 1") are the per-copy calls inside loops and are skipped.
+	if (-not $fnAst) { return $false }
+	$calls = $fnAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Step-SubProgress' }, $true) |
+		Sort-Object { $_.Extent.StartOffset }
+	$nums = @($calls | ForEach-Object { $e = $_.CommandElements[1]; if ($e -is [System.Management.Automation.Language.ConstantExpressionAst]) { [double]$e.Value } })
+	$ok = $true; for ($j = 1; $j -lt $nums.Count; $j++) { if ($nums[$j] -lt $nums[$j - 1]) { $ok = $false } }
+	$ok
+}
 $s1 = Join-Path $srcDir 'scripts1.ps1'; $s2 = Join-Path $srcDir 'scripts2.ps1'; $s3 = Join-Path $srcDir 'scripts3.ps1'
 
-# site 3: Invoke-GuestInvite, UnitsTotal 3
+# site 3: Invoke-GuestInvite, UnitsTotal 3 (STATIC - reason: a one-person guest invite, not a bulk loop,
+# so it has no known-total Step-Progress to seed SpTotal; its 3 sub-steps are checked by presence +
+# UnitsTotal + ascending ORDER in the AST per test f).
 $t3 = SubTotals (Get-FnAst $s1 'Invoke-GuestInvite')
 Assert ($t3.Count -ge 3 -and (@($t3 | Where-Object { $_ -ne '3' }).Count -eq 0)) "site 3 (guest invite): >=3 calls, all UnitsTotal 3" "got=$($t3 -join '|')"
-# site 7: all four Convert-* functions, UnitsTotal 2
+Assert (SubUnitsAscending (Get-FnAst $s1 'Invoke-GuestInvite')) "site 3 (guest invite): Step-SubProgress Units are in ascending source order (ORDER check)"
+# site 7: Convert-ConvOne emits step 1 (UnitsTotal 8); each Convert-* emits steps 2-4 + copies, all UnitsTotal 8
+$tConvOne = SubTotals (Get-FnAst $s2 'Convert-ConvOne')
+Assert ($tConvOne.Count -eq 1 -and $tConvOne[0] -eq '8') "site 7 (Convert-ConvOne): exactly one first-part step, UnitsTotal 8" "got=$($tConvOne -join '|')"
 foreach ($fn in 'Convert-M365ToDistList', 'Convert-SharedToDistList', 'Convert-DistListToM365', 'Convert-DistListToShared') {
 	$t = SubTotals (Get-FnAst $s2 $fn)
-	Assert ($t.Count -ge 2 -and (@($t | Where-Object { $_ -ne '2' }).Count -eq 0)) "site 7 ($fn): two-part, all UnitsTotal 2" "got=$($t -join '|')"
+	Assert ($t.Count -ge 4 -and (@($t | Where-Object { $_ -ne '8' }).Count -eq 0)) "site 7 ($fn): P=4 two-part, all UnitsTotal 8" "got=$($t -join '|')"
 }
 # site 8: CreateADAccounts, UnitsTotal 16
 $t8 = SubTotals (Get-FnAst $s2 'CreateADAccounts')

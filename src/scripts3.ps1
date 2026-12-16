@@ -311,7 +311,10 @@ function Remove-UserFromAllGroups {
 		Step-SubProgress 2 4   # bulk: read their groups (second lookup; end of the first part)
 		foreach ($o in $objs) {
 			if (-not $label) { Step-Progress }   # single op climbs the bar per item; in bulk the outer loop owns the accurate fill
-			$ei++; if ($nObjs -gt 0) { Step-SubProgress (2 + 2 * $ei / $nObjs) 4 }   # bulk: each group entry handled (removed, skipped or failed)
+			# Count entries ALREADY handled ($ei = the j-1 before this one), so the bar never moves for a
+			# group until that group has been dealt with; the after-loop call below counts the last entry.
+			if ($nObjs -gt 0) { Step-SubProgress (2 + 2 * $ei / $nObjs) 4 }
+			$ei++
 			$ap = $o.AdditionalProperties
 			if ("$($ap['@odata.type'])" -notlike '*group') { continue }   # skip directory roles / admin units
 			$name = "$($ap['displayName'])"; $gt = @($ap['groupTypes']); $mail = [bool]$ap['mailEnabled']; $sec = [bool]$ap['securityEnabled']; $gmail = "$($ap['mail'])"
@@ -332,6 +335,7 @@ function Remove-UserFromAllGroups {
 				$done.Add("$label $name ($cat)")
 			} catch { Write-Host "  failed on $name`: $($_.Exception.Message)" -ForegroundColor Yellow; $failed.Add("$label $name ($cat) - $($_.Exception.Message)") }
 		}
+		if ($nObjs -gt 0) { Step-SubProgress (2 + 2 * $ei / $nObjs) 4 }   # bulk: the last entry handled (every continue path counts via the next-iteration / this after-loop call)
 	}
 	function Get-SelectedTypes { @{ DL = ($dlCheck.IsChecked -eq $true); M365 = ($m365Check.IsChecked -eq $true); Sec = ($secCheck.IsChecked -eq $true); MailSec = ($mailSecCheck.IsChecked -eq $true) } }
 

@@ -711,6 +711,13 @@ function New-PasteMembersDialog {
 	$winTitle = if ($isRemove) { 'Remove people from lists/groups (paste)' } else { 'Add people to lists/groups (paste)' }
 	# "Load people from a mailbox or group..." is an ADD-only shortcut: load the people of a shared
 	# mailbox, distribution list or Microsoft 365 group into the top box for review. Nothing in remove mode.
+	# The two instruction lines (hint + STEP 1) are built once here. In remove mode they sit at the top of
+	# the body; in add mode they move below the Load section, inside $copyBlock (between its Divider and the
+	# "- or paste or type the people here -" line). Same texts, styles, TextWrapping and Margins either way.
+	$instructionBlock = @"
+			<TextBlock Text="$hintLine" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+			<TextBlock Text="$topLabel" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+"@
 	$copyBlock = ''
 	$rightsBlock = ''
 	if (-not $isRemove) {
@@ -744,6 +751,7 @@ function New-PasteMembersDialog {
 				<TextBlock x:Name="CopyNotLoadedBody" Style="{DynamicResource Small}" TextWrapping="Wrap" Margin="0,4,0,0"/>
 			</Expander>
 			<Border Style="{DynamicResource Divider}"/>
+'@ + $instructionBlock + @'
 			<TextBlock Text="- or paste or type the people here -" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,0,0,4"/>
 '@
 		$rightsBlock = @'
@@ -754,8 +762,7 @@ function New-PasteMembersDialog {
 <StackPanel Margin="16" Width="480">
 	<Border Style="{DynamicResource Card}">
 		<StackPanel>
-			<TextBlock Text="$hintLine" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,0,0,8"/>
-			<TextBlock Text="$topLabel" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+$(if ($isRemove) { $instructionBlock })
 $copyBlock
 			<Grid>
 				<TextBox x:Name="PasteInput" Style="{DynamicResource TextArea}" Height="90" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>

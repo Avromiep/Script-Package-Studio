@@ -427,6 +427,78 @@ Assert ($mainText -notmatch 'straight away' -and $readmeText -notmatch 'straight
 Assert (([regex]::Matches($claudeText, [regex]::Escape("update that script's in-app instructions to match"))).Count -eq 1) "the CLAUDE.md docs-rule bullet is present exactly once"
 Assert ($s2Text -notmatch 'once a lookup CONFIRMED') "scripts2.ps1 no longer has the stale v3.4.13 comment"
 
+# =====================================================================================
+Write-Host 'Paste List instructions placement (add mode: between the Load section and the paste box)'
+
+# Build the REAL dialog body for each mode: load New-PasteMembersDialog by AST and capture the
+# -BodyXaml it hands to New-StyledDialog (mocked to record it and stop before any WPF / FindName).
+# This checks the built child order per mode, not just the order of lines in the source.
+$pmdAst = ($s1ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'New-PasteMembersDialog' }, $true) | Select-Object -First 1)
+Assert ([bool]$pmdAst) "found New-PasteMembersDialog by AST"
+. ([scriptblock]::Create($pmdAst.Extent.Text))
+$script:CapturedBody = $null
+function New-StyledDialog { param($Title, $Icon, $BodyXaml) $script:CapturedBody = $BodyXaml; throw 'STOP_AFTER_BODY' }
+function Get-PasteBody([string]$Action) {
+	$script:CapturedBody = $null
+	try { New-PasteMembersDialog -Action $Action | Out-Null } catch { if ($_.Exception.Message -ne 'STOP_AFTER_BODY') { throw } }
+	return $script:CapturedBody
+}
+$nsWpf = "xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'"
+function Get-BodyKids([string]$body) {
+	[xml]$doc = "<root $nsWpf>`n$body`n</root>"
+	$outer   = $doc.DocumentElement.ChildNodes | Where-Object { $_.LocalName -eq 'StackPanel' } | Select-Object -First 1
+	$border  = $outer.ChildNodes  | Where-Object { $_.LocalName -eq 'Border' }    | Select-Object -First 1
+	$content = $border.ChildNodes | Where-Object { $_.LocalName -eq 'StackPanel' } | Select-Object -First 1
+	return @($content.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+}
+function IdxWhere($kids, [scriptblock]$pred) { for ($i = 0; $i -lt $kids.Count; $i++) { if (& $pred $kids[$i]) { return $i } }; return -1 }
+function IsText($n, [string]$t) { $n.LocalName -eq 'TextBlock' -and $n.GetAttribute('Text') -eq $t }
+function IsDivider($n)          { $n.LocalName -eq 'Border' -and $n.GetAttribute('Style') -eq '{DynamicResource Divider}' }
+function HasPasteInput($n)       { $n.LocalName -eq 'Grid' -and $n.OuterXml -match 'PasteInput' }
+
+$hintText  = 'Top = the PEOPLE. Bottom = WHERE they go.'
+$addStep1  = 'STEP 1 - WHO to add (the people): load them from a mailbox or group, or paste their emails or any text containing them'
+$remStep1  = 'STEP 1 - WHO to remove (the people): paste their emails or any text containing them'
+$pasteLine = '- or paste or type the people here -'
+
+# ---- ADD mode: Load controls, Divider, hint, STEP 1, "- or paste...", then the PasteInput grid ----
+$addKids = Get-BodyKids (Get-PasteBody 'add')
+$aDiv   = IdxWhere $addKids { param($n) IsDivider $n }
+$aHint  = IdxWhere $addKids { param($n) IsText $n $hintText }
+$aStep  = IdxWhere $addKids { param($n) IsText $n $addStep1 }
+$aPaste = IdxWhere $addKids { param($n) IsText $n $pasteLine }
+$aPI    = IdxWhere $addKids { param($n) HasPasteInput $n }
+Assert ($aDiv -ge 0 -and $aHint -ge 0 -and $aStep -ge 0 -and $aPaste -ge 0 -and $aPI -ge 0) "add mode: all placement anchors are present" "div=$aDiv hint=$aHint step=$aStep paste=$aPaste pi=$aPI"
+Assert ($aDiv -lt $aHint)   "add mode: the Divider comes before the hint line"
+Assert ($aHint -lt $aStep)  "add mode: the hint line comes before the STEP 1 line"
+Assert ($aStep -lt $aPaste) "add mode: the STEP 1 line comes before the '- or paste...' line"
+Assert (($aPI - $aPaste) -eq 1) "add mode: the '- or paste...' line is directly above the PasteInput grid"
+Assert ($aHint -gt 0 -and (IsDivider $addKids[$aHint - 1])) "add mode: the Divider is directly above the hint line"
+$aBtn = IdxWhere $addKids { param($n) $n.GetAttribute('x:Name') -eq 'CopyFromBtn' }
+Assert ($aBtn -ge 0 -and $aBtn -lt $aHint) "add mode: the Load section (its button) sits above the instructions"
+
+# ---- REMOVE mode: hint, STEP 1, then the PasteInput grid - no Divider, no '- or paste...' before it ----
+$remBody = Get-PasteBody 'remove'
+$remKids = Get-BodyKids $remBody
+$rHint = IdxWhere $remKids { param($n) IsText $n $hintText }
+$rStep = IdxWhere $remKids { param($n) IsText $n $remStep1 }
+$rPI   = IdxWhere $remKids { param($n) HasPasteInput $n }
+Assert ($rHint -eq 0) "remove mode: the hint line is the first child" "rHint=$rHint"
+Assert ($rStep -eq 1) "remove mode: the STEP 1 line is the second child" "rStep=$rStep"
+Assert ($rPI -eq 2)   "remove mode: the PasteInput grid is the third child" "rPI=$rPI"
+$remHead = @($remKids[0..($rPI - 1)])
+Assert (-not ($remHead | Where-Object { IsDivider $_ })) "remove mode: no Divider sits before the PasteInput grid"
+Assert ($remBody -notmatch [regex]::Escape($pasteLine)) "remove mode: the '- or paste...' line is absent"
+
+# ---- texts unchanged; each instruction line appears exactly once per mode; styles + margins kept ----
+Assert ((@($addKids | Where-Object { IsText $_ $hintText })).Count -eq 1) "add mode: the hint line appears exactly once"
+Assert ((@($addKids | Where-Object { IsText $_ $addStep1 })).Count -eq 1) "add mode: the STEP 1 line appears exactly once"
+Assert ((@($remKids | Where-Object { IsText $_ $hintText })).Count -eq 1) "remove mode: the hint line appears exactly once"
+Assert ((@($remKids | Where-Object { IsText $_ $remStep1 })).Count -eq 1) "remove mode: the STEP 1 line appears exactly once"
+$hintNode = $addKids[$aHint]; $stepNode = $addKids[$aStep]
+Assert ($hintNode.GetAttribute('Style') -eq '{DynamicResource Dim}' -and $hintNode.GetAttribute('TextWrapping') -eq 'Wrap' -and $hintNode.GetAttribute('Margin') -eq '0,0,0,8') "add mode: the hint line keeps its Style, TextWrapping and Margin"
+Assert ($stepNode.GetAttribute('Style') -eq '{DynamicResource Dim}' -and $stepNode.GetAttribute('TextWrapping') -eq 'Wrap' -and $stepNode.GetAttribute('Margin') -eq '0,0,0,4') "add mode: the STEP 1 line keeps its Style, TextWrapping and Margin"
+
 Write-Host ""
 if ($script:Fail) { Write-Host "COPY MEMBERS TESTS: $($script:Fail) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "COPY MEMBERS TESTS: all passed" -ForegroundColor Green

@@ -1055,7 +1055,7 @@ $rightsBlock
 				Update-UiNow
 				continue
 			}
-			$tPeople = $members.Count; $tS = Get-StepsPerPerson $cat; $tPairsDone = 0   # B2 per-target bar counters
+			$tS = Get-StepsPerPerson $cat   # steps per person for the per-person second bar
 			$skipM  = [System.Collections.Generic.List[string]]::new()
 			$addedM = [System.Collections.Generic.List[string]]::new()
 			$noopM  = [System.Collections.Generic.List[string]]::new()
@@ -1159,7 +1159,6 @@ $rightsBlock
 				} finally {
 					try { Write-Host ("timing: pair $pi of $ptot | " + ((@($pairParts) + "screen $pairScreen ms") -join ' | ')) } catch {}
 				}
-				$tPairsDone++   # B2: this pair is finished (any unrun steps of a broken pair are counted here)
 				# B2: pair end (reached for done, failed, skipped and no-op) - overall counts this pair as
 				# done; the second bar fills to 100% with one unthrottled pump, then the next person resets it.
 				Set-LoopProgress $pi $ptot 12 100
@@ -1880,11 +1879,14 @@ function Add-Contacts {
                                       # address would otherwise break the lookup -> no match -> double invite)
         $existing = $null
         try { $existing = Get-MgUser -Filter "mail eq '$ef'" -ErrorAction Stop | Select-Object -First 1 } catch {}
+        Step-SubProgress 1 3   # looked up by mail
         if (-not $existing) { try { $existing = Get-MgUser -Filter "otherMails/any(x:x eq '$ef')" -ErrorAction Stop | Select-Object -First 1 } catch {} }
-        if ($existing) { Write-Host "$e is already in the directory - no invite sent." -ForegroundColor Yellow; return }
+        Step-SubProgress 2 3   # looked up by otherMails (or passed the point where it would have run)
+        if ($existing) { Write-Host "$e is already in the directory - no invite sent." -ForegroundColor Yellow; Step-SubProgress 3 3; return }
         $p = @{ InvitedUserEmailAddress = $e; InviteRedirectUrl = 'https://myapps.microsoft.com'; SendInvitationMessage = $true; ErrorAction = 'Stop' }
         if ("$displayName".Trim()) { $p.InvitedUserDisplayName = "$displayName".Trim() }
         $inv = New-MgInvitation @p
+        Step-SubProgress 3 3   # invite sent
         Write-Host "Invited $e as a guest - they'll get an invitation email." -ForegroundColor Cyan
     }
 

@@ -225,10 +225,11 @@ $script:ConfirmAnswer = $false; $script:ConfirmCalls = 0; $script:ConfirmSeen = 
 function Confirm-YesNo([string]$Title, [string]$Message, [string]$Icon = '', [switch]$DefaultNo) { $script:ConfirmCalls++; $script:ConfirmSeen = @{ Title = $Title; Message = $Message; DefaultNo = [bool]$DefaultNo }; $script:Order.Add("confirm $Title"); return $script:ConfirmAnswer }
 function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }
 function Disable-OneAd { param($username) $script:Order.Add("disable-onead $username") }
-function Disable-OneEmail { param($email) $script:Order.Add("disable-oneemail $email"); Set-ItemStatus "${email}: removing MFA methods" }
+function Disable-OneEmail { param($email, $SubBase = -1, $SubTotal = 0) $script:Order.Add("disable-oneemail $email"); Set-ItemStatus "${email}: removing MFA methods" }
 function Set-ItemStatus { param($Text) $script:Order.Add("status: $Text") }
 function Set-LoopProgress { param($Done, $Total, $Lo, $Hi) $v = $Lo + [int](($Hi - $Lo) * $Done / $Total); $script:Bar.Add([int]$v) }
 function Step-Progress { param($Item, $Index, $Total) }
+function Step-SubProgress { param($Units, $UnitsTotal) if ($null -ne $script:Sub) { $script:Sub.Add([pscustomobject]@{ U = [double]$Units; T = [double]$UnitsTotal }) } }
 function Reset-Throughput {}
 function Complete-Progress { param($Text) $script:Order.Add("complete $Text") }
 function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:Order.Add("popup $Title") }
@@ -262,6 +263,7 @@ function ResetH {
 	$script:TenantNow = @{ Key = 'T'; Active = 'A'; Switching = $false }
 	$script:FindRows = @(); $script:FindCalls = 0; $script:OpenCalls = 0; $script:OpenRows = $null
 	$script:ConfirmAnswer = $false; $script:ConfirmCalls = 0; $script:ConfirmSeen = $null; $script:Busy = $false
+	$script:Sub = [System.Collections.Generic.List[object]]::new()   # v3.4.18: records Step-SubProgress calls
 	$progressBar1.Value = 0
 }
 function Set-SingleControls([bool]$ad, [bool]$email, [string]$adText = 'bob', $stamp = $null, $openTenant = $null, [bool]$members = $false, [bool]$auto = $false) {
@@ -468,7 +470,7 @@ Remove-Item function:Set-MailboxAutoReplyConfiguration, function:New-TermAutoRep
 Write-Host "(h) bulk: a Found username disables the resolved sam; an email/bad/unknown username fails the row, email part skipped, run continues"
 function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; Message = "No AD user with username $t" } }
 function Disable-OneAd { param($username) $script:Order.Add("disable-onead $username") }
-function Disable-OneEmail { param($email) $script:Order.Add("disable-oneemail $email") }
+function Disable-OneEmail { param($email, $SubBase = -1, $SubTotal = 0) $script:Order.Add("disable-oneemail $email") }
 function Invoke-AddMemberPrompt { param($email, $BarFrom = -1, $BarTo = -1) return @{ Added = @(); Failed = @() } }
 function Invoke-AutoReplyPrompt { param($email) return @{ State = 'Skipped'; Reason = '' } }
 
@@ -505,6 +507,11 @@ try {
 	Assert (Has $script:Order 'resolve carol') "the run continued to the last row after earlier failures"
 	$sum = @($script:Order | Where-Object { $_ -like 'summary *' })[0]
 	Assert ($sum -eq 'summary done=1 failed=4') "the summary counts are real: 1 done, 4 failed" "got=$sum"
+	# v3.4.18: the bulk loop drives the overall bar on this row's real sub-steps (alice = AD resolve + disable,
+	# UnitsTotal = 2 AD + 6 email = 8). Disable-OneEmail is mocked, so only the loop's own 2 AD calls record.
+	$adSub = @($script:Sub | Where-Object { $_.T -eq 8 })
+	Assert ($adSub.Count -ge 2) "site 13: the bulk loop fired Step-SubProgress for the AD steps (UnitsTotal 8)" "got=$($adSub.Count)"
+	Assert (($adSub | ForEach-Object { [double]$_.U }) -join ',' -eq '1,2') "site 13: AD sub-steps count 1 then 2 of the row total" "got=$(($adSub | ForEach-Object { $_.U }) -join ',')"
 }
 finally { Set-Location $start; Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
@@ -518,7 +525,7 @@ Write-Host "PART D (v3.4.14): the confirm stamp clears after every run; a pasted
 # fresh, isolated handler mocks with throw flags so a run can fail partway on purpose
 $script:DisAdThrow = $false; $script:DisEmailThrow = $false; $script:NoticeThrow = $false
 function Disable-OneAd { param($username) $script:Order.Add("disable-onead $username"); if ($script:DisAdThrow) { throw 'ad boom' } }
-function Disable-OneEmail { param($email) $script:Order.Add("disable-oneemail $email"); if ($script:DisEmailThrow) { throw 'email boom' } }
+function Disable-OneEmail { param($email, $SubBase = -1, $SubTotal = 0) $script:Order.Add("disable-oneemail $email"); if ($script:DisEmailThrow) { throw 'email boom' } }
 function Invoke-AddMemberPrompt { param($email, $BarFrom = -1, $BarTo = -1) return @{ Added = @(); Failed = @() } }
 function Invoke-AutoReplyPrompt { param($email) return @{ State = 'Skipped'; Reason = '' } }
 function Resolve-AdUserForTerminate([string]$Text) { $t = "$Text".Trim(); $script:Order.Add("resolve $t"); if ($script:ResolveMap.ContainsKey($t)) { return $script:ResolveMap[$t] }; return @{ State = 'NotFound'; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "No AD user with username $t" } }

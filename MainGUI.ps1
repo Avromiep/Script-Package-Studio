@@ -540,6 +540,11 @@ $progressBar1 | Add-Member -MemberType ScriptProperty -Name Value `
 		param($v)
 		$pb = $script:UI.MainProgress
 		$target = [double]$v
+		# When the bar goes idle (0 or below) or finished (100 or above) the per-item sub-step memory ends
+		# with the run: this one place covers every end helper, the global handler, Reset-RunProgress and
+		# every direct "= 0" / "= 100". Step-SubProgress writes only 12..95 and Step-Progress only 12..95,
+		# so nothing INSIDE a run is affected.
+		if ($target -le 0 -or $target -ge 100) { $script:SpIndex = 0; $script:SpTotal = 0; $script:SpUnits = 0.0; $script:SpLast = -1 }
 		# Progress must be honest: show a bit the instant a script starts and clearly reach 100% at the
 		# end. Because scripts run on the UI thread, a glide can't animate through a blocking call - so
 		# big steps snap (instant, never stuck mid-glide) and only small per-item loop steps glide.
@@ -549,7 +554,7 @@ $progressBar1 | Add-Member -MemberType ScriptProperty -Name Value `
 				$script:ProgTarget = 0                      # reset the self-advancing loop ticker
 				$script:TpStart = $null; $script:TpCount = 0  # reset the throughput clock
 				try { $script:UI.StatusDetail.Text = '' } catch {}   # clear the right-side progress detail
-				try { Clear-TargetProgress } catch {}                # hide the per-target bar when idle
+				try { Clear-TargetProgress } catch {}                # hide the per-person bar when idle
 				$pb.BeginAnimation([System.Windows.Controls.Primitives.RangeBase]::ValueProperty, $null)
 				$pb.Value = 0
 			} else {
@@ -593,14 +598,20 @@ function Step-Progress([string]$Item = '', [int]$Index = 0, [int]$Total = 0) {
 	# (before the item's blocking work), instead of the bar and counter trailing one item behind.
 	if ($Item) { Set-ItemStatusText $Item }
 	if ($Total -gt 0) {
-		# Known total (a counted loop): fill the bar ACCURATELY by $Index of $Total - it climbs straight
-		# to the real fraction done and never jumps backward. Right side shows "N of M · ~Xs each · ~Ys left".
-		Set-LoopProgress $Index $Total
+		# Known total (a counted loop): the bar shows items FINISHED so far (Index - 1), and
+		# Step-SubProgress adds the finished share of the item now running, so the bar moves on real
+		# work inside the item and reaches 100 only when the script's own end helper sets it.
+		# Right side shows "N of M · ~Xs each · ~Ys left".
+		Set-LoopProgress ([Math]::Max(0, $Index - 1)) $Total
+		$script:SpIndex = $Index; $script:SpTotal = $Total
+		$script:SpUnits = [double]([Math]::Max(0, $Index - 1))
+		$script:SpLast  = [double]$progressBar1.Value   # the value just set, so the helper knows it owns the bar
 		$tp = Get-ThroughputText ($Index - 1) $Total
 		Set-StatusDetail ("$Index of $Total" + $(if ($tp) { " · $tp" } else { '' }))
 		Update-UiNow        # known total: paint text, bar and counter together, before the work
 	} else {
 		# Unknown total: the self-advancing nudge toward ~93% + a "N done · ~Xs each" readout.
+		$script:SpTotal = 0   # no per-item sub-steps on an unknown-total loop
 		if ($script:ProgTarget -lt 8 -or $script:ProgTarget -ge 100) { $script:ProgTarget = 8 }
 		$script:ProgTarget = $script:ProgTarget + [Math]::Max(1, [int]((93 - $script:ProgTarget) * 0.16))
 		if ($script:ProgTarget -gt 93) { $script:ProgTarget = 93 }
@@ -610,6 +621,34 @@ function Step-Progress([string]$Item = '', [int]$Index = 0, [int]$Total = 0) {
 		$progressBar1.Value = $script:ProgTarget
 		Update-UiNow $true  # fast unknown-total loop: throttled repaint
 	}
+}
+
+# Move the overall bar WITHIN the item a known-total Step-Progress is currently on, by real finished
+# sub-steps (lookups, each add/remove, each member/group) - never time, never a fake animation. It
+# only ever moves forward, never past the current item's own share, and never to 100 (the script's end
+# helper does that). It turns itself off the moment the bar is idle, finished, or was moved by anything
+# else since the last Step-Progress / Step-SubProgress (another script, Paste List, an end helper), so
+# it can never scribble over a value it does not own. Silent (no host/log/transcript output, even in
+# catch) and it leaves $Error exactly as it found it.
+$script:SpIndex = 0; $script:SpTotal = 0; $script:SpUnits = 0.0; $script:SpLast = -1
+function Step-SubProgress([double]$Units, [double]$UnitsTotal) {
+	$errN = $Error.Count
+	try {
+		if ($script:SpTotal -le 0 -or $UnitsTotal -le 0) { return }
+		$f = $Units / $UnitsTotal
+		if ($f -gt 0.98) { $f = 0.98 }
+		$u = [Math]::Max(0, $script:SpIndex - 1) + $f
+		if ($u -le $script:SpUnits) { return }
+		$v = 12 + [int](83 * $u / $script:SpTotal)
+		if ($v -gt 95) { $v = 95 } elseif ($v -lt 12) { $v = 12 }
+		$cur = [double]$progressBar1.Value
+		if ($cur -ne $script:SpLast -or $cur -le 0 -or $cur -ge 100) { $script:SpTotal = 0; return }
+		$script:SpUnits = $u
+		$progressBar1.Value = $v
+		$script:SpLast = [double]$progressBar1.Value
+		Update-UiNow $true
+	} catch {}
+	finally { while ($Error.Count -gt $errN) { $Error.RemoveAt(0) } }
 }
 
 # Format a rough duration for the throughput readout / ETA.
@@ -736,7 +775,7 @@ function Set-ItemSkipped([string]$Target) {
 }
 # Put the status strip back to a clean idle state after a run that started (locked) but did NOT finish:
 # the swap "go back", or a throw. Setting the overall bar to 0 drives the $progressBar1 proxy's idle path
-# (stop the pulse, clear the right-side detail, hide the per-target bar); the detail-clear and hide are
+# (stop the pulse, clear the right-side detail, hide the per-person bar); the detail-clear and hide are
 # repeated here so the idle state holds even where the proxy isn't the live one. NEVER sets 100%.
 function Reset-RunProgress {
 	try { $progressBar1.Value = 0 } catch {}

@@ -83,9 +83,12 @@ function Remove-OneAuthMethod([string]$User, [string]$Type, [string]$Id) {
 		default { throw "this kind of sign-in method can't be removed here." }
 	}
 }
-function Clear-UserAuthMethods([string]$User) {
+function Clear-UserAuthMethods([string]$User, [bool]$SubProgress = $false, [bool]$SignOutAfter = $false) {
 	$methods = Get-MgUserAuthenticationMethod -UserId $User -ErrorAction Stop
+	if ($SubProgress) { Step-SubProgress 1 2 }   # read the sign-in methods (first part = half of this item)
 	$removed = 0
+	$nM = @($methods).Count; $mi = 0
+	$denom = if ($SignOutAfter) { $nM + 1 } else { [Math]::Max(1, $nM) }   # leave room for the sign-out when it's ticked
 	foreach ($m in $methods) {
 		$type = "$($m.AdditionalProperties['@odata.type'])"
 		try {
@@ -100,6 +103,7 @@ function Clear-UserAuthMethods([string]$User) {
 				default { }   # passwordAuthenticationMethod / anything unknown: leave alone
 			}
 		} catch { Write-Host "  couldn't remove $type for $User`: $($_.Exception.Message)" -ForegroundColor Yellow }
+		$mi++; if ($SubProgress) { Step-SubProgress (1 + 1 * $mi / $denom) 2 }   # each removable method handled
 	}
 	return $removed
 }
@@ -727,7 +731,10 @@ function Convert-M365ToDistList($Rec, [bool]$MoveAddr, [string]$RenameBase) {
 	} else {
 		$new = New-DistributionGroup -Name "$alias-New" -ErrorAction Stop
 	}
-	foreach ($m in $members) { try { Add-DistributionGroupMember -Identity $new.Identity -Member $m -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $m : $($_.Exception.Message)" -ForegroundColor Yellow } }
+	$cN = @($members).Count; $ci = 0
+	Step-SubProgress 1 2   # lookup + read + create done (first half of this conversion)
+	foreach ($m in $members) { try { Add-DistributionGroupMember -Identity $new.Identity -Member $m -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $m : $($_.Exception.Message)" -ForegroundColor Yellow }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 } }   # each member copied (failures count too)
 	if ($owners.Count) { try { Set-DistributionGroup -Identity $new.Identity -ManagedBy $owners -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't set owners: $($_.Exception.Message)" -ForegroundColor Yellow } }
 	return $fails
 }
@@ -748,7 +755,10 @@ function Convert-SharedToDistList($Rec, [bool]$MoveAddr, [string]$RenameBase) {
 	} else {
 		$new = New-DistributionGroup -Name "$alias-New" -ErrorAction Stop
 	}
-	foreach ($p in $people) { try { Add-DistributionGroupMember -Identity $new.Identity -Member $p -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $p : $($_.Exception.Message)" -ForegroundColor Yellow } }
+	$cN = @($people).Count; $ci = 0
+	Step-SubProgress 1 2   # lookup + read + create done (first half of this conversion)
+	foreach ($p in $people) { try { Add-DistributionGroupMember -Identity $new.Identity -Member $p -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $p : $($_.Exception.Message)" -ForegroundColor Yellow }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 } }   # each person copied (failures count too)
 	return $fails
 }
 
@@ -773,7 +783,10 @@ function Convert-DistListToM365($Rec, [bool]$MoveAddr, [string]$RenameBase) {
 		$new = New-UnifiedGroup -DisplayName "$($Rec.DisplayName)" -Alias "$alias-New" -AccessType Private -ErrorAction Stop
 		$newId = "$($new.PrimarySmtpAddress)"
 	}
-	foreach ($m in $people) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Members -Links $m -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $m : $($_.Exception.Message)" -ForegroundColor Yellow } }
+	$cN = @($people).Count; $ci = 0
+	Step-SubProgress 1 2   # lookup + read + create done (first half of this conversion)
+	foreach ($m in $people) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Members -Links $m -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't add $m : $($_.Exception.Message)" -ForegroundColor Yellow }
+		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 } }   # each member copied (failures count too)
 	foreach ($o in $ownerAddrs) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Owners -Links $o -ErrorAction Stop } catch { $fails++; Write-Host "  couldn't set owner $o : $($_.Exception.Message)" -ForegroundColor Yellow } }
 	try { Set-UnifiedGroup -Identity $newId -AutoSubscribeNewMembers:$true -ErrorAction Stop } catch {}
 	foreach ($m in $people) { try { Add-UnifiedGroupLinks -Identity $newId -LinkType Subscribers -Links $m -ErrorAction SilentlyContinue } catch {} }
@@ -804,6 +817,8 @@ function Convert-DistListToShared($Rec, [bool]$MoveAddr, [bool]$SendAs, [string]
 		Start-Sleep -Seconds 5
 	}
 	$target = if ($mbx) { "$($mbx.Identity)" } else { "$($new.Identity)" }
+	$cN = @($members).Count; $ci = 0
+	Step-SubProgress 1 2   # lookup + read + create (+ the existing wait) done (first half of this conversion)
 	foreach ($m in $members) {
 		$rtd = "$($m.RecipientTypeDetails)"
 		$who = "$($m.PrimarySmtpAddress)"
@@ -815,6 +830,7 @@ function Convert-DistListToShared($Rec, [bool]$MoveAddr, [bool]$SendAs, [string]
 		} else {
 			Write-Host "  skipped $who - a $(Get-RecipientTypeName $rtd) can't open a mailbox." -ForegroundColor Yellow
 		}
+		$ci++; if ($cN -gt 0) { Step-SubProgress (1 + 1 * $ci / $cN) 2 }   # each person's access copied (failures/skips count too)
 	}
 	return $fails
 }
@@ -1354,6 +1370,7 @@ function New-ADAccounts {
 			Write-Host "Gathering info..."
 
 			$sourceUser = Get-ADUser -Identity $row.SourceUser -Properties *
+			Step-SubProgress 1 16   # read source user
 
 			if ($null -eq $sourceUser) {
 				throw "source user '$($row.SourceUser)' not found"
@@ -1361,6 +1378,7 @@ function New-ADAccounts {
 
 			$ouPath = $sourceUser.DistinguishedName -replace "CN=[^,]+,", ""
 			$ou = Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$ouPath'"
+			Step-SubProgress 2 16   # read source user's OU
 
 			if ($null -eq $ou) {
 				throw "the source user's OU ('$ouPath') was not found, so the new user has nowhere to go"
@@ -1373,10 +1391,13 @@ function New-ADAccounts {
 
 			Write-Host "Creating new user $samAccountName..."
 			Assert-ADUserNotExists $samAccountName $userPrincipalName
-			if ($preview) { $created.Add($who); continue }
+			Step-SubProgress 3 16   # new name checked free
+			if ($preview) { $created.Add($who); Step-SubProgress 16 16; continue }   # preview: skipped writes count as finished
 			New-ADUser -SamAccountName $samAccountName -Name $displayName -UserPrincipalName $userPrincipalName -DisplayName $displayName -AccountPassword (ConvertTo-SecureString $row.Password -AsPlainText -Force) -Enabled $true -Path $ou.DistinguishedName -GivenName $row.GivenName -Surname $row.Surname
+			Step-SubProgress 4 16   # user created
 
 			$newUser = Get-ADUser -Filter "SamAccountName -eq '$($row.SamAccountName -replace "'", "''")'"
+			Step-SubProgress 5 16   # read the new user back
 
 			Write-Host "Copying attributes from source user $($sourceUser.SamAccountName) to new user $($newUser.SamAccountName)..."
 			# Copy additional attributes from the source user
@@ -1384,6 +1405,7 @@ function New-ADAccounts {
 			Set-ADUser -Identity $row.SamAccountName -ScriptPath $sourceUser.ScriptPath
 			Set-ADUser -Identity $row.SamAccountName -PasswordNeverExpires $sourceUser.PasswordNeverExpires
 			Set-ADUser -Identity $row.SamAccountName -CannotChangePassword $sourceUser.CannotChangePassword
+			Step-SubProgress 6 16   # attributes copied
 
 			Write-Host "Checking if source user $($sourceUser.SamAccountName) has a Home Directory..."
 			# Check if the source user has a HomeDirectory
@@ -1414,10 +1436,13 @@ function New-ADAccounts {
 			} else {
 				Write-Host "Source user $($sourceUser.SamAccountName) does not have a HomeDirectory. Skipping HomeDirectory creation for the new user $($newUser.SamAccountName)."
 			}
+			Step-SubProgress 7 16   # home folder handled (copied, or the source had none)
 
 			Write-Host "Copying group membership from source user $($sourceUser.SamAccountName) to new user $($newUser.SamAccountName)..."
 			# Copy security group memberships
 			$sourceGroups = Get-ADPrincipalGroupMembership -Identity $sourceUser.DistinguishedName
+			$nG = @($sourceGroups).Count; $gi = 0
+			Step-SubProgress 8 16   # read source groups (end of the first part)
 			foreach ($group in $sourceGroups) {
 				Set-ItemStatus "Copying groups for $($row.SamAccountName): $($group.Name)..."
 				# Check if the new user is already a member of the group
@@ -1426,6 +1451,7 @@ function New-ADAccounts {
 					# Add the new user to the group if they are not already a member
 					Add-ADGroupMember -Identity $group.DistinguishedName -Members $row.SamAccountName
 				}
+				$gi++; if ($nG -gt 0) { Step-SubProgress (8 + 8 * $gi / $nG) 16 }   # each source group copied
 			}
 			$created.Add($who)
 			Write-Host "Finished creating new user $who."
@@ -1568,6 +1594,7 @@ function New-ADAndEmailAccounts {
 			Write-Host "Gathering info..."
 
 			$sourceUser = Get-ADUser -Identity $row.SourceUser -Properties *
+			Step-SubProgress 1 22   # read source user
 
 			if ($null -eq $sourceUser) {
 				throw "source user '$($row.SourceUser)' not found"
@@ -1575,6 +1602,7 @@ function New-ADAndEmailAccounts {
 
 			$ouPath = $sourceUser.DistinguishedName -replace "CN=[^,]+,", ""
 			$ou = Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$ouPath'"
+			Step-SubProgress 2 22   # read source user's OU
 
 			if ($null -eq $ou) {
 				throw "the source user's OU ('$ouPath') was not found, so the new user has nowhere to go"
@@ -1588,11 +1616,15 @@ function New-ADAndEmailAccounts {
 
 			Write-Host "Creating new user $samAccountName..."
 			Assert-ADUserNotExists $row.SamAccountName $userPrincipalName
+			Step-SubProgress 3 22   # AD name checked free
 			Assert-MgUserNotExists $emailAddress
-			if ($preview) { $created.Add($who); continue }
+			Step-SubProgress 4 22   # email checked free
+			if ($preview) { $created.Add($who); Step-SubProgress 22 22; continue }   # preview exits here; skipped writes count as finished
 			New-ADUser -SamAccountName $row.SamAccountName -Name $displayName -UserPrincipalName $userPrincipalName -DisplayName $displayName -AccountPassword (ConvertTo-SecureString $row.Password -AsPlainText -Force) -Enabled $true -Path $ou.DistinguishedName -GivenName $row.GivenName -Surname $row.Surname
+			Step-SubProgress 5 22   # AD user created
 
 			$newUser = Get-ADUser -Filter "SamAccountName -eq '$($row.SamAccountName -replace "'", "''")'"
+			Step-SubProgress 6 22   # read the new user back
 
 			Write-Host "Copying attributes from source user $($sourceUser.SamAccountName) to new user $($newUser.SamAccountName)..."
 			# Copy additional attributes from the source user
@@ -1600,6 +1632,7 @@ function New-ADAndEmailAccounts {
 			Set-ADUser -Identity $row.SamAccountName -ScriptPath $sourceUser.ScriptPath
 			Set-ADUser -Identity $row.SamAccountName -PasswordNeverExpires $sourceUser.PasswordNeverExpires
 			Set-ADUser -Identity $row.SamAccountName -CannotChangePassword $sourceUser.CannotChangePassword
+			Step-SubProgress 7 22   # attributes copied
 
 			Write-Host "Checking if source user $($sourceUser.SamAccountName) has a Home Directory..."
 			# Check if the source user has a HomeDirectory
@@ -1630,10 +1663,13 @@ function New-ADAndEmailAccounts {
 			} else {
 				Write-Host "Source user $($sourceUser.SamAccountName) does not have a HomeDirectory. Skipping HomeDirectory creation for the new user $($newUser.SamAccountName)."
 			}
+			Step-SubProgress 8 22   # home folder handled (copied, or the source had none)
 
 			Write-Host "Copying group membership from source user $($sourceUser.SamAccountName) to new user $($newUser.SamAccountName)..."
 			# Copy security group memberships
 			$sourceGroups = Get-ADPrincipalGroupMembership -Identity $sourceUser.DistinguishedName
+			$nG = @($sourceGroups).Count; $gi = 0
+			Step-SubProgress 9 22   # read source groups (end of the first part)
 			foreach ($group in $sourceGroups) {
 				Set-ItemStatus "Copying groups for $($row.SamAccountName): $($group.Name)..."
 				# Check if the new user is already a member of the group
@@ -1642,7 +1678,9 @@ function New-ADAndEmailAccounts {
 					# Add the new user to the group if they are not already a member
 					Add-ADGroupMember -Identity $group.DistinguishedName -Members $row.SamAccountName
 				}
+				$gi++; if ($nG -gt 0) { Step-SubProgress (9 + 11 * $gi / $nG) 22 }   # each source group copied
 			}
+			if ($nG -le 0) { Step-SubProgress 20 22 }   # no source groups: pass the group part
 
 			# Create mailbox
 			$passwordProfile = @{
@@ -1651,6 +1689,7 @@ function New-ADAndEmailAccounts {
 			}
 
 			New-MgUser -AccountEnabled -PasswordProfile $passwordProfile -DisplayName $displayName -GivenName $row.GivenName -Surname $row.Surname -UserPrincipalName $emailAddress -MailNickname $row.SamAccountName -UsageLocation $(if ("$($row.UsageLocation)".Trim()) { "$($row.UsageLocation)".Trim() } else { 'US' })
+			Step-SubProgress 21 22   # cloud user created
 
 			# Set license
 			switch ($licenseComboBox.Text) {
@@ -1684,6 +1723,7 @@ function New-ADAndEmailAccounts {
 				}
 				Default { Write-Host "No license selected or invalid entry." }
 			}
+			Step-SubProgress 22 22   # license assigned (or none selected) - capped by the helper
 			$created.Add($who)
 			Write-Host "Finished creating $who." -ForegroundColor Cyan
 			} catch {
@@ -1780,8 +1820,10 @@ function New-EmailAccounts {
 
 
 			Assert-MgUserNotExists $emailAddress
-			if ($preview) { $created.Add($who); return }
+			Step-SubProgress 1 3   # address checked free
+			if ($preview) { $created.Add($who); Step-SubProgress 3 3; return }   # preview: skipped writes count as finished
 			New-MgUser -AccountEnabled -PasswordProfile $passwordProfile -DisplayName $displayName -GivenName $firstName -Surname $lastName -UserPrincipalName $emailAddress -MailNickname $mailNickname -UsageLocation $(if ("$($_.UsageLocation)".Trim()) { "$($_.UsageLocation)".Trim() } else { 'US' })
+			Step-SubProgress 2 3   # cloud user created
 
 			# Set license
 			switch ($licenseComboBox.Text) {
@@ -1815,6 +1857,7 @@ function New-EmailAccounts {
 				}
 				Default { Write-Host "No license selected or invalid entry." }
 			}
+			Step-SubProgress 3 3   # license assigned (or none selected)
 			$created.Add($who)
 			} catch {
 				$msg = "$($_.Exception.Message)".Trim()
@@ -1877,7 +1920,9 @@ function Reset-MFA {
 
 	# Clear all re-registerable methods (shared helper), then optionally revoke sessions.
 	function Clear-MfaFor([string]$u) {
-		$removed = Clear-UserAuthMethods $u
+		# The sub-progress flags only move the bar in the bulk loop (a known-total Step-Progress item);
+		# on the single Reset MFA path the helper's own off-switch makes them a no-op.
+		$removed = Clear-UserAuthMethods $u $true ($revokeCheck.IsChecked -eq $true)
 		if ($revokeCheck.IsChecked -eq $true) { Revoke-MgUserSignInSession -UserId $u -ErrorAction Stop | Out-Null }
 		return $removed
 	}
@@ -1907,6 +1952,7 @@ function Reset-MFA {
 			Step-Progress "Resetting MFA for $u..." $i $tot
 			try { $n = Clear-MfaFor $u; $created.Add("$u ($n cleared)") }
 			catch { Write-Host "Failed on $u`: $($_.Exception.Message)" -ForegroundColor Red; $failed.Add("$u - $($_.Exception.Message)") }
+			Step-SubProgress 2 2   # sign-in methods cleared and sign-out done (or not ticked)
 		}
 		Show-AccountResults 'Reset MFA' $created $failed -DoneWord 'Reset' -FailWord 'Failed'
 		Unlock-ScriptWindow
@@ -2204,22 +2250,30 @@ function Terminate-Disable-ADAndEmailAccounts {
 	# actually LOCK THE PERSON OUT - reset password, revoke sessions, disable the cloud account - are
 	# tracked, and if any of them failed the function THROWS at the end. That way a row never reports
 	# "Disabled" while the account is really still usable (the fired-employee risk).
-	function Disable-OneEmail([string]$email) {
+	function Disable-OneEmail([string]$email, [double]$SubBase = -1, [double]$SubTotal = 0) {
+		# $SubBase/$SubTotal let the BULK Disable loop fold this mailbox's 6 steps into the row's overall-bar
+		# share. They're off by default, and the sub-helper no-ops anyway on the single Terminate path.
 		Set-ItemStatus "${email}: converting to shared mailbox"
 		$mailbox = Get-Mailbox -Identity $email -ErrorAction Stop
 		Set-Mailbox -Identity $email -Type Shared -ErrorAction Stop
 		Write-Host "Converted $email to a shared mailbox." -ForegroundColor Cyan
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 1) $SubTotal }   # converted to shared
 		$critical = @()
 		Set-ItemStatus "${email}: resetting password"
 		try { $pm = Get-MgUserAuthenticationPasswordMethod -UserId $email -ErrorAction Stop; Reset-MgUserAuthenticationMethodPassword -UserId $email -AuthenticationMethodId $pm.Id -ErrorAction Stop | Out-Null; Write-Host "  reset password." } catch { Write-Host "  couldn't reset password: $($_.Exception.Message)" -ForegroundColor Yellow; $critical += "reset the password ($($_.Exception.Message))" }
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 2) $SubTotal }   # password reset
 		Set-ItemStatus "${email}: signing out"
 		try { Revoke-MgUserSignInSession -UserId $email -ErrorAction Stop | Out-Null; Write-Host "  revoked sessions." } catch { Write-Host "  couldn't revoke sessions: $($_.Exception.Message)" -ForegroundColor Yellow; $critical += "revoke sessions ($($_.Exception.Message))" }
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 3) $SubTotal }   # signed out
 		Set-ItemStatus "${email}: disabling account"
 		try { Update-MgUser -UserId $email -AccountEnabled:$false -ErrorAction Stop; Write-Host "  disabled the cloud account." } catch { Write-Host "  couldn't disable cloud account: $($_.Exception.Message)" -ForegroundColor Yellow; $critical += "disable the cloud account ($($_.Exception.Message))" }
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 4) $SubTotal }   # cloud account disabled
 		Set-ItemStatus "${email}: removing licenses"
 		Remove-UserLicenses $email
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 5) $SubTotal }   # licenses removed
 		Set-ItemStatus "${email}: removing MFA methods"
 		try { $n = Clear-UserAuthMethods $email; if ($n -gt 0) { Write-Host "  removed $n MFA method(s)." } else { Write-Host "  no MFA methods to remove." } } catch { Write-Host "  couldn't clear MFA methods: $($_.Exception.Message)" -ForegroundColor Yellow }
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 6) $SubTotal }   # MFA methods removed
 		if ($critical.Count) { throw "the account may NOT be fully blocked - couldn't " + ($critical -join '; ') + ". Check it in the admin center." }
 	}
 
@@ -2501,6 +2555,10 @@ function Terminate-Disable-ADAndEmailAccounts {
 				# Track whether this row actually DID anything, so a row with nothing to do (e.g. only a
 				# username but Block AD is off/unavailable) isn't reported as "Disabled".
 				$ran = $false
+				# Overall-bar sub-steps for this row: equal steps over what the ticks + this row's username/email
+				# will actually run - AD = resolve + disable (2); email = Disable-OneEmail's 6 steps; + each prompt.
+				$spTotal = $(if ($blockAd -and $u) { 2 } else { 0 }) + $(if ($blockEmail -and $e) { 6 } else { 0 }) + $(if ($blockEmail -and $e -and ($addMembersCheck.IsChecked -eq $true)) { 1 } else { 0 }) + $(if ($blockEmail -and $e -and ($addAutoReplyCheck.IsChecked -eq $true)) { 1 } else { 0 })
+				$spDone = 0
 				if ($blockAd -and $u) {
 					# C6: the bulk Username is the plain-username path only - no @, no email->username strip, no
 					# UPN/mail fallback. A bad/unknown/ambiguous username fails the WHOLE row (its email part
@@ -2508,18 +2566,23 @@ function Terminate-Disable-ADAndEmailAccounts {
 					if ($u -match '@') { throw 'Username cannot be an email in the bulk file' }
 					$rr = Resolve-AdUserForTerminate $u
 					if ("$($rr.State)" -ne 'Found') { throw "$($rr.Message)" }
+					$spDone++; Step-SubProgress $spDone $spTotal   # resolved the AD user
 					Disable-OneAd $rr.Sam
+					$spDone++; Step-SubProgress $spDone $spTotal   # AD account disabled
 					$ran = $true
 				}
 				if ($blockEmail -and $e) {
-					Disable-OneEmail $e
+					Disable-OneEmail $e $spDone $spTotal
+					$spDone += 6
 					if ($addMembersCheck.IsChecked -eq $true) {
 						$mr = Invoke-AddMemberPrompt $e
 						if ($mr -and $mr.Failed) { foreach ($mf in $mr.Failed) { $failed.Add("$who - mailbox member: $mf") } }
+						$spDone++; Step-SubProgress $spDone $spTotal   # add-member prompt finished
 					}
 					if ($addAutoReplyCheck.IsChecked -eq $true) {
 						$ar = Invoke-AutoReplyPrompt $e
 						if ($ar -and "$($ar.State)" -eq 'Failed') { $failed.Add("$who - auto-reply: $($ar.Reason)") }
+						$spDone++; Step-SubProgress $spDone $spTotal   # auto-reply prompt finished
 					}
 					$ran = $true
 				}

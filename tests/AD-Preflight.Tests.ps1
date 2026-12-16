@@ -83,6 +83,7 @@ function Unlock-ScriptWindow { $script:Log.Add('unlock') }
 function Show-Notice([string]$Title, [string]$Message, [string]$Kind = 'Info') { $script:Log.Add("popup $Title") }
 function Show-AccountResults { param($What, $Created, $Failed, [switch]$Preview, $DoneWord, $FailWord) $script:Log.Add('summary') }
 function Step-Progress { param($Text, $i, $tot) }
+function Step-SubProgress { param($Units, $UnitsTotal) if ($null -ne $script:AclSub) { $script:AclSub.Add([pscustomobject]@{ U = [double]$Units; T = [double]$UnitsTotal }) } }
 function Reset-Throughput {}
 function Complete-Progress { param($Text) $script:Log.Add("complete $Text") }
 function Set-ItemStatus { param($Text) }
@@ -365,8 +366,11 @@ if ($onWin) {
 	try {
 		Set-AclControls; $script:singleRadioButton.IsChecked = $false; $script:multipleRadioButton.IsChecked = $true
 		$script:ResolveReturn = @{ Sid = $domainSid; Name = 'CONTOSO\jdoe' }
+		$script:AclSub = [System.Collections.Generic.List[object]]::new()   # v3.4.18: record overall-bar sub-steps
 		Run-Acl
 		Assert ($script:AddedRules.Count -eq 2) "two rules built for two folders" "count=$($script:AddedRules.Count)"
+		# v3.4.18 site 18: each folder drives two sub-steps (after Get-Acl, after Set-Acl), UnitsTotal 2.
+		Assert ($script:AclSub.Count -eq 4 -and (@($script:AclSub | Where-Object { $_.T -ne 2 }).Count -eq 0)) "site 18: two folders each fired Step-SubProgress twice (UnitsTotal 2)" "got=$($script:AclSub.Count)/$(($script:AclSub | ForEach-Object { "$($_.U):$($_.T)" }) -join ',')"
 		$allDeny = @($script:AddedRules | Where-Object { "$($_.AccessControlType)" -ne 'Deny' }).Count -eq 0
 		$allSid = @($script:AddedRules | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $domainSid.Value }).Count -eq 0
 		Assert ($allDeny) "both rules are Deny"

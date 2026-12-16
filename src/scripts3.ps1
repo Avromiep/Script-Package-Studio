@@ -304,10 +304,14 @@ function Remove-UserFromAllGroups {
 		$uid = $null
 		Set-ItemStatus "Reading $email's groups...$PersonSuffix"
 		try { $uid = (Get-MgUser -UserId $email -ErrorAction Stop).Id } catch { $failed.Add("$label cloud lookup - $($_.Exception.Message)"); return }
+		Step-SubProgress 1 4   # bulk: looked up the user (first of two lookups)
 		$objs = @()
 		try { $objs = Get-MgUserMemberOf -UserId $email -All -ErrorAction Stop } catch { $failed.Add("$label memberOf lookup - $($_.Exception.Message)"); return }
+		$nObjs = @($objs).Count; $ei = 0
+		Step-SubProgress 2 4   # bulk: read their groups (second lookup; end of the first part)
 		foreach ($o in $objs) {
 			if (-not $label) { Step-Progress }   # single op climbs the bar per item; in bulk the outer loop owns the accurate fill
+			$ei++; if ($nObjs -gt 0) { Step-SubProgress (2 + 2 * $ei / $nObjs) 4 }   # bulk: each group entry handled (removed, skipped or failed)
 			$ap = $o.AdditionalProperties
 			if ("$($ap['@odata.type'])" -notlike '*group') { continue }   # skip directory roles / admin units
 			$name = "$($ap['displayName'])"; $gt = @($ap['groupTypes']); $mail = [bool]$ap['mailEnabled']; $sec = [bool]$ap['securityEnabled']; $gmail = "$($ap['mail'])"
@@ -699,9 +703,11 @@ function Set-ACLPermissions {
 				$continuousProgressBar.Value = 50 + [int](45 * $i / $tot)
 				$aclPath = $_
 				$acl = Get-Acl $aclPath
+				Step-SubProgress 1 2   # read the folder's permissions done
 				$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($acctId,"$rights","$inheritanceFlags","$propagationFlags","$accessControlType")
 				$acl.AddAccessRule($rule)
 				Set-Acl $aclPath $acl
+				Step-SubProgress 2 2   # permissions saved
 			}
 			$continuousProgressBar.Value = 100
 			$continuousProgressBar.Value = 0

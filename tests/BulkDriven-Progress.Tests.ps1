@@ -194,12 +194,36 @@ Write-Host "site 7 (Convert-SharedToDistList) driven inside a bulk item, 2 peopl
 $rec7 = DriveHelper { [void](Convert-SharedToDistList ([pscustomobject]@{ PrimarySmtpAddress = 'shared@contoso.com'; DisplayName = 'Shared'; LegacyExchangeDN = 'x' }) $false '') }
 # floor 12, read(33), move-skipped step3(43), create(54), copy1(74), copy2(93)
 Assert (($rec7 -join ',') -eq '12,33,43,54,74,93') "site 7: bar = 12,33,43,54,74,93 (P=4 first part, then per-person copies)" "got=$($rec7 -join ',')"
-# item 2: the REAL Convert-* pipeline output is a SINGLE number (the fail count) despite its internal
-# Step-SubProgress calls - Step-SubProgress never leaks a value into the pipeline (CLAUDE.md: "$fails |
-# Select-Object -Last 1 is the plain fail count"). Driven inside an active 1-item bulk run.
-$progressBar1.Value = 0; Step-Progress 'item' 1 1
-$convOut = @(Convert-SharedToDistList ([pscustomobject]@{ PrimarySmtpAddress = 'shared@contoso.com'; DisplayName = 'Shared'; LegacyExchangeDN = 'x' }) $false '')
-Assert ($convOut.Count -eq 1 -and ($convOut[0] -is [int]) -and $convOut[0] -eq 0) "item 2: Convert-SharedToDistList emits exactly one pipeline value - the plain fail count (0)" "got=[$($convOut -join ',')] count=$($convOut.Count)"
+# item 2: EACH of the four REAL Convert-* helpers emits a SINGLE number (the fail count) on the pipeline
+# despite its internal Step-SubProgress calls - Step-SubProgress never leaks a value into the pipeline
+# (CLAUDE.md: "$fails | Select-Object -Last 1 is the plain fail count"). Driven inside an active 1-item
+# bulk run with mocked Exchange cmdlets. Each direction's reads are mocked to return empty collections so
+# the clean path runs to a 0 fail count with no copy failures.
+function Get-UnifiedGroupLinks { param($Identity, $LinkType, $ResultSize, $ErrorAction) @() }
+function Set-DistributionGroup { param($Identity, $ManagedBy, $ErrorAction) }
+function Get-DistributionGroup { param($Identity, $ErrorAction) [pscustomobject]@{ ManagedBy = @() } }
+function Expand-ConvListMembers { param($addr) @() }
+function Get-ConvAdminUpn { '' }
+function New-UnifiedGroup { [pscustomobject]@{ PrimarySmtpAddress = 'new@contoso.com'; Identity = 'NewUG' } }
+function Set-UnifiedGroup { param($Identity, $AutoSubscribeNewMembers, $ErrorAction) }
+function Add-UnifiedGroupLinks { param($Identity, $LinkType, $Links, $ErrorAction) }
+function New-Mailbox { [pscustomobject]@{ Identity = 'sharedmb' } }
+function Get-Mailbox { param($Identity, $ErrorAction) [pscustomobject]@{ Identity = 'sharedmb' } }   # truthy -> the wait loop breaks at once (no Start-Sleep)
+function Add-MailboxPermission { param($Identity, $User, $AccessRights, $InheritanceType, $AutoMapping, $ErrorAction) }
+function Add-RecipientPermission { param($Identity, $Trustee, $AccessRights, $Confirm, $ErrorAction) }
+foreach ($cf in 'Convert-SharedToDistList', 'Convert-M365ToDistList', 'Convert-DistListToM365', 'Convert-DistListToShared') { . ([scriptblock]::Create((Get-Fn $cf).Extent.Text)) }
+$convRec = [pscustomobject]@{ PrimarySmtpAddress = 'shared@contoso.com'; DisplayName = 'Shared'; LegacyExchangeDN = 'x' }
+$convFour = @(
+	@{ N = 'Convert-SharedToDistList'; Call = { Convert-SharedToDistList $convRec $false '' } }
+	@{ N = 'Convert-M365ToDistList';   Call = { Convert-M365ToDistList   $convRec $false '' } }
+	@{ N = 'Convert-DistListToM365';   Call = { Convert-DistListToM365   $convRec $false '' } }
+	@{ N = 'Convert-DistListToShared'; Call = { Convert-DistListToShared $convRec $false $false '' } }
+)
+foreach ($c in $convFour) {
+	$progressBar1.Value = 0; Step-Progress 'item' 1 1
+	$convOut = @(& $c.Call)
+	Assert ($convOut.Count -eq 1 -and ($convOut[0] -is [int]) -and $convOut[0] -eq 0) "item 2: $($c.N) emits exactly one pipeline value - the plain fail count (0)" "got=[$($convOut -join ',')] count=$($convOut.Count)"
+}
 
 # ===================================================================================================
 # item 2: Convert-ConvOne drives each of the four Convert-* directions and maps its result to a status/
@@ -277,10 +301,10 @@ $cmCapOff = DriveCapture { Clear-UserAuthMethods 'leaver@contoso.com' $false $fa
 $cmCapOn  = DriveCapture { Clear-UserAuthMethods 'leaver@contoso.com' $true  $false }
 Assert ($cmCapOff.Streams -eq $cmCapOn.Streams -and $cmCapOff.Log -eq $cmCapOn.Log) "Clear-UserAuthMethods: identical pipeline+printed output (and cmdlet log) off vs on" "offLen=$($cmCapOff.Streams.Length) onLen=$($cmCapOn.Streams.Length)"
 Assert ($cmCapOff.Bar -ne $cmCapOn.Bar) "Clear-UserAuthMethods: ONLY the bar differs on vs off" "offBar=$($cmCapOff.Bar) onBar=$($cmCapOn.Bar)"
-# off right after a stale bulk run: still inert
-$progressBar1.Value = 100; $progressBar1.Value = 0   # a run ended -> state cleared
-$recStale = DriveHelper { [void](Clear-UserAuthMethods 'leaver@contoso.com' $false $false) }; $logStale = @($script:CallLog) -join ','
-Assert ($logStale -eq 'get-methods,rm-phone,rm-auth') "Clear-UserAuthMethods: same cmdlet log off after a stale run" "got=[$logStale]"
+# off right after a stale bulk run: pipeline + printed output AND cmdlet log still match the off baseline
+$progressBar1.Value = 100; $progressBar1.Value = 0   # a prior run ended -> sub-step state cleared
+$cmCapStale = DriveCapture { Clear-UserAuthMethods 'leaver@contoso.com' $false $false }
+Assert ($cmCapStale.Streams -eq $cmCapOff.Streams -and $cmCapStale.Log -eq $cmCapOff.Log) "Clear-UserAuthMethods: same pipeline+printed output + cmdlet log off after a stale run" "staleLen=$($cmCapStale.Streams.Length) baseLen=$($cmCapOff.Streams.Length) staleLog=[$($cmCapStale.Log)]"
 
 Write-Host "test e: Disable-OneEmail SubBase/SubTotal is inert when off (same cmdlet log, no extra bar move)"
 function Get-Mailbox { param($Identity, $ErrorAction) $script:CallLog.Add('get-mailbox'); [pscustomobject]@{ Identity = 'mb' } }
@@ -421,7 +445,11 @@ function Show-ConvSummary { param($Counts, $Lines) }
 function Show-AccountResults { param([string]$What, $Created, $Failed, [switch]$Preview, [string]$DoneWord = 'Created', [string]$FailWord = 'Failed') $progressBar1.Value = 100; $progressBar1.Value = 0 }   # scripts2.ps1: Complete-Progress -> 100, then -> 0
 
 # --- per-path cmdlet / dialog stand-ins (set controls fresh each call; none writes the bar) ---
-function Clear-MfaFor { param($u) 2 }
+# the REAL Clear-MfaFor -> REAL Clear-UserAuthMethods chain (Graph cmdlets are the mocks above, which log
+# to $script:CallLog). The single Reset MFA path passes SubProgress=$true, but at SpTotal=0 (single state)
+# Step-SubProgress is a no-op, so the chain runs for real yet the bar stays the fixed 40,0.
+. ([scriptblock]::Create((Get-Fn 'Clear-UserAuthMethods').Extent.Text))
+. ([scriptblock]::Create((Get-Fn 'Clear-MfaFor').Extent.Text))
 function Confirm-ADAvailable { $true }
 function Test-SignedIn { $true }
 function Get-ADUser { [CmdletBinding()] param($Identity, $Filter, $Properties) if ($Filter) { [pscustomobject]@{ SamAccountName = 'newuser' } } else { $script:FakeSource } }
@@ -429,7 +457,7 @@ function Disable-ADAccount { [CmdletBinding()] param($Identity) }
 function Set-Mailbox { [CmdletBinding()] param($Identity, $Type) $script:CallLog.Add('set-mailbox') }
 function Get-MgUserAuthenticationPasswordMethod { [CmdletBinding()] param($UserId) [pscustomobject]@{ Id = 'p' } }
 function Reset-MgUserAuthenticationMethodPassword { [CmdletBinding()] param($UserId, $AuthenticationMethodId) }
-function Revoke-MgUserSignInSession { [CmdletBinding()] param($UserId) }
+function Revoke-MgUserSignInSession { [CmdletBinding()] param($UserId) $script:CallLog.Add('revoke') }
 function Update-MgUser { [CmdletBinding()] param($UserId, $AccountEnabled) }
 function Remove-UserLicenses { param($User) }
 function Get-TermTenantStamp { @{ Key = 'T'; Active = 'A'; Switching = $false } }
@@ -507,8 +535,13 @@ foreach ($h in $handlers) {
 				& $sb
 				$script:emailInput = [pscustomobject]@{ Text = 'leaver@contoso.com' }; $script:revokeCheck = [pscustomobject]@{ IsChecked = $ro }
 				$script:Rec = [System.Collections.Generic.List[int]]::new()
+				$script:CallLog = [System.Collections.Generic.List[string]]::new()
 				OnResetButtonClick
-				Assert (("$(@($script:Rec) -join ',')" -eq '40,0') -and ($script:SpTotal -eq 0)) "Reset MFA ($stName, sign-out=$ro): bar = 40,0 and SpTotal stays 0 (no move while Clear-MfaFor runs)" "rec=$(@($script:Rec) -join ',') SpTotal=$($script:SpTotal)"
+				# the real Clear-MfaFor -> Clear-UserAuthMethods chain ran: read the methods, remove the phone +
+				# authenticator (FakeMethods), then sign them out only when sign-out is ticked.
+				$chainLog = @($script:CallLog) -join ','
+				$expChain = if ($ro) { 'get-methods,rm-phone,rm-auth,revoke' } else { 'get-methods,rm-phone,rm-auth' }
+				Assert (("$(@($script:Rec) -join ',')" -eq '40,0') -and ($script:SpTotal -eq 0) -and ($chainLog -eq $expChain)) "Reset MFA ($stName, sign-out=$ro): real Clear-MfaFor->Clear-UserAuthMethods chain ran [$expChain], bar = 40,0, SpTotal stays 0 (no move while it runs)" "rec=$(@($script:Rec) -join ',') SpTotal=$($script:SpTotal) log=[$chainLog]"
 			}
 		}
 	}

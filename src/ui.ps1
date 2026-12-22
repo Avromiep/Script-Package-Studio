@@ -1738,7 +1738,9 @@ function Resolve-AdUserForTerminate([string]$Text) {
 	function New-FoundResult($u, [bool]$via) {
 		$nm = if ("$($u.DisplayName)".Trim()) { "$($u.DisplayName)" } else { "$($u.SamAccountName)" }
 		$m = "Found: $nm ($($u.SamAccountName))" + $(if ($via) { ' - matched by email address' } else { '' })
-		return @{ State = 'Found'; Sam = "$($u.SamAccountName)"; DisplayName = $nm; ViaAddress = $via; Message = $m }
+		# Mail + ProxyAddresses travel on the Found result so Block's "Email doesn't match" check reads them from
+		# this same (actually-performed) read - never logged; the one fixed transcript line above is unchanged.
+		return @{ State = 'Found'; Sam = "$($u.SamAccountName)"; DisplayName = $nm; ViaAddress = $via; Message = $m; Mail = "$($u.mail)"; ProxyAddresses = @($u.proxyAddresses) }
 	}
 
 	$t = "$Text".Trim()
@@ -1841,69 +1843,21 @@ function Test-PickAddress([string]$Addr, [string]$Original) {
 	return $true
 }
 
-# Pure test (no logging, no AD or Exchange call): does this account really carry $Email, or is $Email at
-# least on the same domain as one of the account's own routable addresses (mail / smtp proxy / UPN)? It
-# decides whether a username-matched Terminate pick needs the "Email doesn't match" warning. Its OWN
-# normaliser matches the accepted-domain code: trim, split at the LAST "@", TrimEnd('.'), ToLowerInvariant;
-# exact string compares only, never -like/-match/substring on the addresses. Fail-safe: any doubt -> $false
-# (warn). $Accepted is the tenant's accepted-domain set (Get-AcceptedDomainList) and may be $null; it is
-# consulted ONLY by rule 3b. A Sam match alone never counts; subdomains are not equal.
-function Test-AdEmailMatchesAccount([string]$Email, [string]$Sam, [string]$Upn, [string]$Mail, $ProxyAddresses, $Accepted = $null) {
-	try {
-		$domOf = {
-			param([string]$v)
-			$s = "$v".Trim(); $at = $s.LastIndexOf('@')
-			if ($at -lt 0) { return '' }
-			return $s.Substring($at + 1).Trim().TrimEnd('.').ToLowerInvariant()
-		}
-		$addrOf = {
-			param([string]$v)
-			$s = "$v".Trim(); $at = $s.LastIndexOf('@')
-			if ($at -lt 1) { return '' }
-			$local = $s.Substring(0, $at).Trim()
-			$dom = $s.Substring($at + 1).Trim().TrimEnd('.')
-			if ($local -eq '' -or $dom -eq '') { return '' }
-			return ($local + '@' + $dom).ToLowerInvariant()
-		}
-		# rule 1: blank / no "@" / empty local or domain -> warn
-		$eNorm = & $addrOf $Email
-		if ($eNorm -eq '') { return $false }
-		$D = & $domOf $Email
-		if ($D -eq '') { return $false }
-
-		$proxies = @($ProxyAddresses) | Where-Object { $null -ne $_ }
-		# rule 2: full-address proof (mail, UPN, or any smtp: proxy equals the email)
-		$mailN = & $addrOf $Mail
-		$upnN = & $addrOf $Upn
-		if ($mailN -ne '' -and $mailN -eq $eNorm) { return $true }
-		if ($upnN -ne '' -and $upnN -eq $eNorm) { return $true }
-		foreach ($p in $proxies) { $ps = "$p"; if ($ps -match '^(?i)smtp:') { $pn = & $addrOf ($ps.Substring(5)); if ($pn -ne '' -and $pn -eq $eNorm) { return $true } } }
-
-		# rule 3: domain comparison
-		$accDomains = [System.Collections.Generic.List[string]]::new()
-		$md = & $domOf $Mail
-		if ($md -ne '') { [void]$accDomains.Add($md) }
-		foreach ($p in $proxies) { $ps = "$p"; if ($ps -match '^(?i)smtp:') { $pd = & $domOf ($ps.Substring(5)); if ($pd -ne '') { [void]$accDomains.Add($pd) } } }
-		$upnDom = & $domOf $Upn
-		# 3a: the email's domain equals one of the account's own address domains or its UPN domain
-		foreach ($ad in $accDomains) { if ($ad -eq $D) { return $true } }
-		if ($upnDom -ne '' -and $upnDom -eq $D) { return $true }
-		# 3b: ONLY when the account has NO mail/smtp-proxy address at all, the UPN domain is empty or not an
-		# accepted domain, and Accepted is a non-empty set that contains the email's domain.
-		if ($accDomains.Count -eq 0) {
-			$set = $Accepted -as [System.Collections.Generic.HashSet[string]]
-			if (-not $set -and $null -ne $Accepted) {
-				$set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-				foreach ($d in @($Accepted)) { if ($null -ne $d) { $dd = ("$d").Trim().TrimEnd('.').ToLowerInvariant(); if ($dd) { [void]$set.Add($dd) } } }
-			}
-			if ($set -and $set.Count -gt 0) {
-				$upnAccepted = ($upnDom -ne '' -and $set.Contains($upnDom))
-				if ((($upnDom -eq '') -or (-not $upnAccepted)) -and $set.Contains($D)) { return $true }
-			}
-		}
-		# 3c: otherwise warn
-		return $false
-	} catch { return $false }
+# v3.4.18: should Block warn "Email doesn't match" for a picked account? Pure test, no logging, no AD/Exchange
+# call, no domain logic and no sign-in/accepted-domain dependency. True ONLY when the account carries at least one
+# of its OWN non-empty email addresses - its 'mail' and/or a proxyAddresses entry starting 'smtp:' (any case; the
+# prefix is stripped) - and NONE of them equals $Email (trimmed, case-insensitive). UserPrincipalName is NOT an
+# email here. An account with empty mail and no smtp proxy has "no email of its own" and never warns (even if its
+# UPN differs). $Email is the address being terminated; $Mail/$ProxyAddresses come from Block's own re-verify read.
+function Test-TermEmailWarn([string]$Email, [string]$Mail, $ProxyAddresses) {
+	$cmp = "$Email".Trim()
+	if ($cmp -eq '') { return $false }
+	$own = [System.Collections.Generic.List[string]]::new()
+	$m = "$Mail".Trim(); if ($m) { [void]$own.Add($m) }
+	foreach ($p in @($ProxyAddresses)) { $ps = "$p"; if ($ps -match '^(?i)smtp:') { $v = $ps.Substring(5).Trim(); if ($v) { [void]$own.Add($v) } } }
+	if ($own.Count -eq 0) { return $false }   # no email of its own -> never warn
+	foreach ($a in $own) { if ([string]::Equals($a, $cmp, [System.StringComparison]::OrdinalIgnoreCase)) { return $false } }
+	return $true
 }
 
 # Cached "the AD module isn't here" flag so the picker doesn't retry the import on every keystroke.
@@ -1975,35 +1929,18 @@ function Find-AdUsersForTerminatePick([string]$Text) {
 		foreach ($k in $addrHits.Keys) { if (-not $sams.Contains("$k")) { [void]$sams.Add("$k") } }
 		foreach ($k in $nameHits.Keys) { if (-not $sams.Contains("$k")) { [void]$sams.Add("$k") } }
 		$droppedUnverified = $false
-		# Lazy, at-most-once accepted-domain lookup: a slow read-only Exchange call, fetched only when a
-		# username-only row still looks foreign (rule 3b), and only while signed in with no tenant switch.
-		$accFetched = $false
-		$acc = $null
 		$rows = [System.Collections.Generic.List[object]]::new()
 		foreach ($sam in $sams) {
 			$u = if ($addrHits.Contains($sam)) { $addrHits[$sam] } else { $nameHits[$sam] }
 			$verified = (& $addrMatches $u)
 			$inName = $nameHits.Contains($sam)
-			if ($verified) { $how = 'email'; $tag = '' }
-			elseif ($inName) { $how = 'username'; $tag = "username only - this account doesn't have that email" }
+			if ($verified) { $how = 'email' }
+			elseif ($inName) { $how = 'username' }   # v3.4.18: no "username only" label; the Block-time check decides the warning
 			else { $droppedUnverified = $true; continue }
 			$s = "$($u.SamAccountName)"; $pick = Test-AdSamUsable $s
-			# EmailMismatch: an address-verified row never warns; a username-only row warns unless the account
-			# shares the email's domain (helper rule 3a) or the email is on one of the tenant's own domains (3b).
-			$em = $false
-			if ($how -eq 'username') {
-				$em = -not (Test-AdEmailMatchesAccount $addr $s "$($u.UserPrincipalName)" "$($u.mail)" $u.proxyAddresses $null)
-				if ($em) {
-					if (-not $accFetched) {
-						$accFetched = $true
-						if ((Test-SignedIn) -and (-not $script:TenantSwitching) -and (Get-Command Get-AcceptedDomainList -ErrorAction SilentlyContinue)) {
-							try { $acc = Get-AcceptedDomainList } catch { $acc = $null }
-						}
-					}
-					if ($acc) { $em = -not (Test-AdEmailMatchesAccount $addr $s "$($u.UserPrincipalName)" "$($u.mail)" $u.proxyAddresses $acc) }
-				}
-			}
-			$rows.Add([pscustomobject]@{ Name = (& $mkName $u); Sam = $s; Upn = (& $mkUpn $u); Enabled = [bool]$u.Enabled; How = $how; QueryText = $t; QueryAddress = $addr; IsInfo = $false; Pickable = $pick; Reason = $(if (-not $pick) { $noPickReason } else { '' }); Tag = $tag; EmailMismatch = $em })
+			# v3.4.18: the finder no longer decides the email warning (no domain lookup here). Block re-reads the picked
+			# account and asks "Email doesn't match" only when the account has its own different email. Tag is always blank.
+			$rows.Add([pscustomobject]@{ Name = (& $mkName $u); Sam = $s; Upn = (& $mkUpn $u); Enabled = [bool]$u.Enabled; How = $how; QueryText = $t; QueryAddress = $addr; IsInfo = $false; Pickable = $pick; Reason = $(if (-not $pick) { $noPickReason } else { '' }); Tag = ''; EmailMismatch = $false })
 		}
 		$rows = @($rows | Sort-Object @{ Expression = { if ($_.How -eq 'email') { 0 } else { 1 } } }, Name | Select-Object -First 12)
 		if (-not $rows.Count) {

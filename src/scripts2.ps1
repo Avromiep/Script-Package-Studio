@@ -2384,10 +2384,15 @@ function Terminate-Disable-ADAndEmailAccounts {
 	# --- AD user box: read-only lookup + pick list (v3.4.13, picker v3.4.15); only a pick sets the confirm stamp ---
 	$adUserStatus = $null
 	# $adCtx is the shared, MUTABLE pick state (a pscustomobject, so the nested handlers mutate it by reference):
-	#   Stamp      = @{ Text; Sam; Name; EmailMismatch; EnteredEmail } once a person is PICKED from the list (else $null)
+	#   Stamp      = @{ Text; Sam; Name; PickedForEmail } once a person is PICKED from the list (else $null).
+	#                PickedForEmail is the email to compare that stood when the person was picked (L29), or '' if none.
 	#   Suppress   = $true only while we set the box text ourselves, so our own TextChanged doesn't clear the stamp
 	#   OpenTenant = the tenant snapshot from when this window opened (C7)
-	$adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null }
+	#   AutoFilled = the local part we last wrote into the AD user box from the Email box (or ''); it tells us the box
+	#                still holds our auto-fill (safe to overwrite) rather than something the user typed.
+	#   PastedEmail= the full address last pasted/typed straight INTO the AD user box (or ''); the Block-time email to
+	#                compare falls back to it when the Email box isn't a complete address. A manual edit clears it.
+	$adCtx = [pscustomobject]@{ Stamp = $null; Suppress = $false; OpenTenant = $null; AutoFilled = ''; PastedEmail = '' }
 	$adPicker = $null   # the AD-user picker handle (set at dialog open). $null means "no list": Block only hints.
 	# The signed-in tenant RIGHT NOW (a function, so a handler reads the real script scope). C7 compares this
 	# to $adCtx.OpenTenant to refuse email work after a tenant switch.
@@ -2405,8 +2410,63 @@ function Terminate-Disable-ADAndEmailAccounts {
 		$adCtx.Stamp = $null
 		if ($adUserStatus) { $adUserStatus.Text = ''; $adUserStatus.Visibility = 'Collapsed' }
 	}
-	# v3.4.15: the ONLY place that sets a non-null stamp. The picker calls this (OnPick) when a person is picked.
-	# EmailMismatch marks a pick that came from a pasted email whose account doesn't actually carry that email.
+	# v3.4.18: the email to compare for the "Email doesn't match" check - the Email box when it's a complete address,
+	# else the address last pasted into the AD user box, else '' (no email, so no warning). Pure read of the controls.
+	function Get-TermCleanEmail([string]$raw) {
+		$clean = ConvertTo-PlainAddress "$raw"
+		$otrim = "$raw".Trim([char]0x200B, [char]0x200C, [char]0x200D, [char]0x2060, [char]0xFEFF, [char]0x00A0)
+		if (Test-PickAddress $clean $otrim) { return $clean }
+		return ''
+	}
+	function Get-TermCompareEmail {
+		$fromBox = Get-TermCleanEmail "$($emailInput.Text)"
+		if ($fromBox -ne '') { return $fromBox }
+		$pasted = "$($adCtx.PastedEmail)".Trim()
+		if ($pasted) { return $pasted }
+		return ''
+	}
+	# Write the email's local part into the AD user box so the normal pick search runs. Only when the box is empty,
+	# still holds our last auto-fill, or still holds the username of a pick we just cleared (never typed text). Our own
+	# write is suppressed for OnAdUserTextChanged (so it isn't read as a paste), but the picker's own TextChanged still
+	# fires and opens the dropdown. A 1-char local part fills the box but is too short to open the list (accepted).
+	function Set-TermUserBoxFromEmail([string]$email, [string]$clearedPickSam = '') {
+		$at = $email.IndexOf('@'); if ($at -lt 1) { return }
+		$local = $email.Substring(0, $at)
+		$cur = "$($adUserInput.Text)"
+		$allow = (-not $cur.Trim()) -or ($cur -eq "$($adCtx.AutoFilled)") -or ($clearedPickSam -ne '' -and $cur -eq $clearedPickSam)
+		if (-not $allow) { return }
+		$adCtx.AutoFilled = $local
+		$adCtx.PastedEmail = ''   # this came from the Email box, not a paste into the AD user box
+		if ($cur -eq $local) { return }
+		$adCtx.Suppress = $true
+		$adUserInput.Text = $local
+		try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}
+		$adCtx.Suppress = $false
+	}
+	# Email box changed: a pick is valid only for the email it was picked under (L29), so clear it when the Email box
+	# becomes a different complete address or is emptied. Then, when Block AD is ticked and the box is a complete
+	# address, auto-fill the AD user box from its local part (which opens the dropdown). Does nothing when Block AD is off.
+	function OnEmailBoxChanged {
+		if ($adCtx.Suppress) { return }
+		$raw = "$($emailInput.Text)"
+		$cmp = Get-TermCleanEmail $raw
+		$boxEmpty = (-not "$raw".Trim())
+		$clearedPickSam = ''
+		if ($adCtx.Stamp) {
+			$stampFor = "$($adCtx.Stamp.PickedForEmail)"
+			if ($boxEmpty -or ($cmp -ne '' -and $cmp -ne $stampFor)) {
+				$clearedPickSam = "$($adCtx.Stamp.Sam)"   # the box may still hold this picked username - auto-fill may overwrite it
+				Reset-LookupStamp
+			}
+		}
+		if ($boxEmpty) { return }                              # clearing the Email box leaves the AD user box as it is
+		if ($cmp -eq '') { return }                            # an incomplete address: no auto-fill, pick (if any) kept
+		if (-not ($blockAdCheck.IsChecked -eq $true)) { return }
+		Set-TermUserBoxFromEmail $cmp $clearedPickSam
+	}
+	# v3.4.15/v3.4.18: the ONLY place that sets a non-null stamp. The picker calls this (OnPick) when a person is
+	# picked. PickedForEmail records the email to compare right now, so Block can tell whether this pick still belongs
+	# to the email being terminated (L29). The warning itself is decided at Block time from the account's own addresses.
 	function OnAdUserPicked($row) {
 		if (-not $row -or $row.IsInfo -or -not $row.Pickable -or -not "$($row.Sam)".Trim()) { return }
 		if (-not ($adUserInput.IsEnabled)) { return }
@@ -2415,13 +2475,7 @@ function Terminate-Disable-ADAndEmailAccounts {
 		$adUserInput.Text = "$($row.Sam)"
 		try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}
 		$adCtx.Suppress = $false
-		# A row the finder built carries EmailMismatch (true only when the email really points elsewhere). A row
-		# without that property is a fail-safe: fall back to the old How-based test, which warns.
-		$hasEm = $null -ne $row.PSObject.Properties['EmailMismatch']
-		$emFlag = if ($hasEm) { [bool]$row.EmailMismatch } else { ("$($row.How)" -eq 'username') }
-		$mismatch = ([bool]"$($row.QueryAddress)".Trim()) -and $emFlag
-		$enteredEmail = if ($mismatch) { "$($row.QueryAddress)" } else { '' }
-		$adCtx.Stamp = @{ Text = "$($row.Sam)"; Sam = "$($row.Sam)"; Name = "$($row.Name)"; EmailMismatch = $mismatch; EnteredEmail = $enteredEmail }
+		$adCtx.Stamp = @{ Text = "$($row.Sam)"; Sam = "$($row.Sam)"; Name = "$($row.Name)"; PickedForEmail = (Get-TermCompareEmail) }
 		if ($adUserStatus) { $adUserStatus.Text = ''; $adUserStatus.Visibility = 'Collapsed' }
 	}
 	# Open the pick list for $text (used by Block when there's no current pick). Sets an inline hint and, when a
@@ -2438,9 +2492,27 @@ function Terminate-Disable-ADAndEmailAccounts {
 		}
 		if ($adPicker) { $adPicker.Open($rows, '') }
 	}
+	# A manual edit of the AD user box clears the pick. v3.4.18: a complete email pasted/typed straight into the box
+	# is remembered (PastedEmail) and replaced by its local part so the normal name search runs; a plain edit (not
+	# an email) clears PastedEmail. Our own suppressed box-writes (auto-fill / a pick) don't reach here.
 	function OnAdUserTextChanged {
 		if ($adCtx.Suppress) { return }
 		Reset-LookupStamp
+		$raw = "$($adUserInput.Text)"
+		$clean = Get-TermCleanEmail $raw
+		if ($clean -ne '') {
+			$adCtx.PastedEmail = $clean
+			$adCtx.AutoFilled = ''   # a paste into the AD box, not an Email-box auto-fill
+			$local = $clean.Substring(0, $clean.IndexOf('@'))
+			if ($raw -ne $local) {
+				$adCtx.Suppress = $true
+				$adUserInput.Text = $local
+				try { $adUserInput.CaretIndex = $adUserInput.Text.Length } catch {}
+				$adCtx.Suppress = $false
+			}
+		} else {
+			$adCtx.PastedEmail = ''
+		}
 	}
 
 	function OnBlockButtonClick {
@@ -2466,20 +2538,18 @@ function Terminate-Disable-ADAndEmailAccounts {
 				$progressBar1.Value = 0
 				return
 			}
-			# A current pick from a pasted email whose account DOESN'T carry that email: ask Yes/No (No is the
-			# default) every time Block is clicked while this pick stands. No keeps the pick and disables nothing.
-			if ($adCtx.Stamp.EmailMismatch) {
-				$pickSam = "$($adCtx.Stamp.Sam)"
-				$ans = Confirm-YesNo "Email doesn't match" "$($adCtx.Stamp.Name) ($pickSam) doesn't have the email $($adCtx.Stamp.EnteredEmail). Run anyway?" -DefaultNo
-				if (-not $ans) { $progressBar1.Value = 0; return }
-				if (-not $adCtx.Stamp -or "$($adCtx.Stamp.Sam)" -ne $pickSam -or "$($adCtx.Stamp.Text)" -ne $adUser) {
-					Show-AdPickList $adUser
-					$progressBar1.Value = 0
-					return
-				}
+			# L29 belt-and-braces: a pick is valid only for the email it was picked under. If the email to compare now
+			# differs from the one the pick was taken for, treat it as no pick: clear it, open the list and stop.
+			$cmpEmail = Get-TermCompareEmail
+			if ("$($adCtx.Stamp.PickedForEmail)" -ne $cmpEmail) {
+				Reset-LookupStamp
+				Show-AdPickList $adUser
+				$progressBar1.Value = 0
+				return
 			}
-			# Re-verify the picked sAMAccountName once more before disabling: it must still resolve, exactly, to
-			# the same account. On failure clear the pick and show an inline label (no modal).
+			# Re-verify the picked sAMAccountName once more before disabling: it must still resolve, exactly, to the
+			# same account. On failure clear the pick and show an inline label (no modal). This is the read whose own
+			# Mail/proxy addresses the "Email doesn't match" check below uses, so a failed read never leads to a disable.
 			$r = Resolve-AdUserForTerminate "$($adCtx.Stamp.Sam)"
 			if ("$($r.State)" -ne 'Found' -or "$($r.Sam)" -ne "$($adCtx.Stamp.Sam)") {
 				$sm = "$($adCtx.Stamp.Sam)"
@@ -2487,6 +2557,13 @@ function Terminate-Disable-ADAndEmailAccounts {
 				Show-LookupLabel @{ State = 'Error'; Message = "Couldn't confirm $sm in AD - pick the person again." }
 				$progressBar1.Value = 0
 				return
+			}
+			# "Email doesn't match": ONLY when there is an email to compare and the picked account carries its OWN,
+			# different, non-empty email address (mail / smtp proxy; UPN doesn't count). No domain or sign-in logic.
+			# No / closed window keeps the pick and disables nothing; the next Block asks again. Yes runs the work.
+			if ($cmpEmail -ne '' -and (Test-TermEmailWarn $cmpEmail "$($r.Mail)" $r.ProxyAddresses)) {
+				$ans = Confirm-YesNo "Email doesn't match" "$($adCtx.Stamp.Name) ($($adCtx.Stamp.Sam)) doesn't have the email $cmpEmail. Run anyway?" -DefaultNo
+				if (-not $ans) { $progressBar1.Value = 0; return }
 			}
 		}
 		if ($blockEmail -and -not (Test-SignedIn)) { Show-Notice 'Not connected' "Connect to the tenant first (top bar) to block email." 'Warn'; return }
@@ -2529,7 +2606,7 @@ function Terminate-Disable-ADAndEmailAccounts {
 		elseif ($done) { Show-Notice 'Done' "Blocked $done." 'Info' }
 		elseif ($errors.Count) { Show-Notice "Couldn't block" ("Nothing was blocked:`n`n" + ($errors -join "`n")) 'Error' }
 		else { Show-Notice 'Nothing done' 'Nothing to block.' 'Warn' }
-		} finally { Unlock-ScriptWindow; Reset-LookupStamp }   # C1: a completed/errored/thrown Block run clears the AD confirm stamp, so the next Block click needs a fresh confirmation
+		} finally { Unlock-ScriptWindow; Reset-LookupStamp; if ($adCtx) { $adCtx.AutoFilled = ''; $adCtx.PastedEmail = '' } }   # C1: a completed/errored/thrown Block run clears the AD confirm stamp, the auto-fill and the pasted-email memory, so the next Block click needs a fresh pick
 		$progressBar1.Value = 0
 	}
 	function OnOpenTemplateButtonClick {
@@ -2623,8 +2700,9 @@ function Terminate-Disable-ADAndEmailAccounts {
 	$adUserStatus = $form.FindName('AdUserStatus')
 	Set-FieldWatermark $adUserInput 'Name, username or email'   # override the picker's watermark in this dialog
 	$adCtx.OpenTenant = Get-TermTenantStamp                     # C7: snapshot the tenant at open
-	$adUserInput.Add_TextChanged({ OnAdUserTextChanged })       # any edit clears the current pick
+	$adUserInput.Add_TextChanged({ OnAdUserTextChanged })       # any edit clears the current pick (and remembers a pasted email)
 	Enable-RecipientAutocomplete $emailInput 'Mailbox'
+	$emailInput.Add_TextChanged({ OnEmailBoxChanged })          # v3.4.18: a complete email auto-fills the AD user box and invalidates a stale pick (L29)
 	$blockEmailCheck = $form.FindName('BlockEmailCheck')
 	$blockAdCheck = $form.FindName('BlockAdCheck')
 	$addMembersCheck = $form.FindName('AddMembersCheck')
@@ -2632,8 +2710,8 @@ function Terminate-Disable-ADAndEmailAccounts {
 	# Enable/disable the email + AD inputs with their checkboxes.
 	$blockEmailCheck.Add_Checked({ $emailInput.IsEnabled = $true; $addMembersCheck.IsEnabled = $true; $addAutoReplyCheck.IsEnabled = $true })
 	$blockEmailCheck.Add_Unchecked({ $emailInput.IsEnabled = $false; $addMembersCheck.IsEnabled = $false; $addAutoReplyCheck.IsEnabled = $false })
-	$blockAdCheck.Add_Checked({ $adUserInput.IsEnabled = $true })
-	$blockAdCheck.Add_Unchecked({ $adUserInput.IsEnabled = $false; Reset-LookupStamp })   # C4: unticking clears any confirmation
+	$blockAdCheck.Add_Checked({ $adUserInput.IsEnabled = $true; OnEmailBoxChanged })   # re-ticking auto-fills from the current Email box
+	$blockAdCheck.Add_Unchecked({ $adUserInput.IsEnabled = $false; Reset-LookupStamp; if ($adCtx) { $adCtx.AutoFilled = ''; $adCtx.PastedEmail = '' } })   # C4: unticking clears the pick, auto-fill and pasted-email memory
 	$form.FindName('BlockBtn').Add_Click({ OnBlockButtonClick })
 	$form.FindName('OpenTemplateBtn').Add_Click({ OnOpenTemplateButtonClick })
 	$form.FindName('DisableBulkBtn').Add_Click({ OnDisableBulkButtonClick })

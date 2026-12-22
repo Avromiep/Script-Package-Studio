@@ -104,6 +104,11 @@ function Resolve-AdUserForTerminate([string]$Text) {
 	return @{ State = $script:ResolveState; Sam = ''; DisplayName = ''; ViaAddress = $false; Message = "(mock $($script:ResolveState))" }
 }
 function Show-LookupLabel($r) { $script:Log.Add("label $($r.State)") }
+# v3.4.18 Terminate email-pick stand-ins (the real logic is exercised in TerminateLookup-Progress.Tests.ps1).
+function Reset-LookupStamp { if ($script:adCtx) { $script:adCtx.Stamp = $null } }
+function Show-AdPickList([string]$t) { $script:Log.Add("pick-list $("$t".Trim())") }
+function Get-TermCompareEmail { return "$($script:emailInput.Text)".Trim() }
+function Test-TermEmailWarn([string]$Email, [string]$Mail, $ProxyAddresses) { return $false }
 function Get-TermTenantStamp { return @{ Key = 'T'; Active = 'A'; Switching = $false } }   # "unchanged" by default
 
 foreach ($n in 'Confirm-ADAvailable','Get-ADUser','Disable-ADAccount','Set-Mailbox','Disable-OneAd','Disable-OneEmail','Test-SignedIn') {
@@ -148,7 +153,9 @@ function Set-TermControls([bool]$ad, [bool]$email) {
 	# v3.4.13: a CONFIRMED stamp for 'bob' by default (so a single click proceeds, as after the user's first
 	# click). OpenTenant stays $null so the tenant gate is a no-op here (its own tests live elsewhere).
 	$script:adUserStatus = $null
-	$script:adCtx = [pscustomobject]@{ Stamp = @{ Text = 'bob'; Sam = 'bob' }; Suppress = $false; OpenTenant = $null }
+	# v3.4.18: the stamp records the email it was picked under (PickedForEmail); the Email box holds the same
+	# address, so Block's L29 belt-and-braces matches and the re-verify proceeds.
+	$script:adCtx = [pscustomobject]@{ Stamp = @{ Text = 'bob'; Sam = 'bob'; Name = 'Bob B'; PickedForEmail = 'bob@contoso.com' }; Suppress = $false; OpenTenant = $null; AutoFilled = ''; PastedEmail = 'bob@contoso.com' }
 }
 
 # ================= (a) fails closed: the AD check THROWS -> nothing happens, throw is caught =================

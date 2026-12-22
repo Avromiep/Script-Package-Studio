@@ -183,12 +183,40 @@ function SubUnitsAscending($fnAst) {
 }
 $s1 = Join-Path $srcDir 'scripts1.ps1'; $s2 = Join-Path $srcDir 'scripts2.ps1'; $s3 = Join-Path $srcDir 'scripts3.ps1'
 
-# site 3: Invoke-GuestInvite, UnitsTotal 3 (STATIC - reason: a one-person guest invite, not a bulk loop,
-# so it has no known-total Step-Progress to seed SpTotal; its 3 sub-steps are checked by presence +
-# UnitsTotal + ascending ORDER in the AST per test f).
+# site 3: Invoke-GuestInvite, UnitsTotal 3. The bulk guest-invite loop (OnBulkContactsButtonClick in
+# scripts1.ps1) calls a known-total Step-Progress before each Invoke-GuestInvite, so inside a bulk item
+# its 3 sub-steps DO move the overall bar. Static checks (presence + UnitsTotal 3 + ascending ORDER) are
+# kept, and the handler is also DRIVEN LIVE below inside a known-total 1-item bulk run.
 $t3 = SubTotals (Get-FnAst $s1 'Invoke-GuestInvite')
 Assert ($t3.Count -ge 3 -and (@($t3 | Where-Object { $_ -ne '3' }).Count -eq 0)) "site 3 (guest invite): >=3 calls, all UnitsTotal 3" "got=$($t3 -join '|')"
 Assert (SubUnitsAscending (Get-FnAst $s1 'Invoke-GuestInvite')) "site 3 (guest invite): Step-SubProgress Units are in ascending source order (ORDER check)"
+
+# ---- site 3 DRIVEN LIVE: Invoke-GuestInvite inside a known-total 1-item bulk run, three cases ----
+# Add a recording setter to the fake UI bar (the real $progressBar1 proxy delegates its writes here), so
+# we can capture the whole bar sequence. $script:Rec is null elsewhere, so earlier tests don't record.
+$script:Rec = $null
+$mainProgress | Add-Member -MemberType ScriptProperty -Name Value -Value { $script:FakeBarValue } -SecondValue { param($v) $script:FakeBarValue = [double]$v; if ($null -ne $script:Rec) { $script:Rec.Add([int]$v) } } -Force
+. ([scriptblock]::Create((Get-FnAst $s1 'Invoke-GuestInvite').Extent.Text))
+$script:GuestByMail = $null; $script:GuestByOther = $null; $script:GuestInvited = $false
+function Get-MgUser { [CmdletBinding()] param($Filter) if ("$Filter" -like 'mail eq*') { $script:GuestByMail } elseif ("$Filter" -like 'otherMails*') { $script:GuestByOther } }
+function New-MgInvitation { param($InvitedUserEmailAddress, $InviteRedirectUrl, $SendInvitationMessage, $ErrorAction, $InvitedUserDisplayName) $script:GuestInvited = $true; [pscustomobject]@{ Id = 'inv' } }
+function Drive-Guest([scriptblock]$Setup) {
+	$progressBar1.Value = 0
+	$script:GuestByMail = $null; $script:GuestByOther = $null; $script:GuestInvited = $false
+	& $Setup
+	$script:Rec = [System.Collections.Generic.List[int]]::new()
+	Step-Progress 'Inviting guest@partner.com...' 1 1   # a known-total 1-item bulk item -> floor 12
+	Invoke-GuestInvite 'guest@partner.com' ''
+	$progressBar1.Value = 100                             # the bulk end helper (Complete-Progress / Show-AccountResults)
+	$seq = @($script:Rec); $script:Rec = $null
+	$seq
+}
+$gMail  = Drive-Guest { $script:GuestByMail = [pscustomobject]@{ Id = 'u1' } }                 # found by mail - no invite
+Assert (("$($gMail -join ',')" -eq '12,40,67,93,100') -and -not $script:GuestInvited) "site 3 live (found by mail): bar 12,40,67,93,100 and NO invite sent" "got=$($gMail -join ',') invited=$script:GuestInvited"
+$gOther = Drive-Guest { $script:GuestByOther = [pscustomobject]@{ Id = 'u2' } }                # found by otherMails - no invite
+Assert (("$($gOther -join ',')" -eq '12,40,67,93,100') -and -not $script:GuestInvited) "site 3 live (found by otherMails): bar 12,40,67,93,100 and NO invite sent" "got=$($gOther -join ',') invited=$script:GuestInvited"
+$gNew   = Drive-Guest { }                                                                      # not found - invite sent
+Assert (("$($gNew -join ',')" -eq '12,40,67,93,100') -and $script:GuestInvited) "site 3 live (not found): bar 12,40,67,93,100 and the invite WAS sent" "got=$($gNew -join ',') invited=$script:GuestInvited"
 # site 7: Convert-ConvOne emits step 1 (UnitsTotal 8); each Convert-* emits steps 2-4 + copies, all UnitsTotal 8
 $tConvOne = SubTotals (Get-FnAst $s2 'Convert-ConvOne')
 Assert ($tConvOne.Count -eq 1 -and $tConvOne[0] -eq '8') "site 7 (Convert-ConvOne): exactly one first-part step, UnitsTotal 8" "got=$($tConvOne -join '|')"

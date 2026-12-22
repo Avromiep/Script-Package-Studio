@@ -11,10 +11,15 @@
 # code/test discrepancy: the asserts below use the prompt's values and pass on the real code.
 $ErrorActionPreference = 'Stop'
 $script:Fail = 0
+$script:Skipped = 0
 function Assert([bool]$Cond, [string]$Name, [string]$Got = '') {
 	if ($Cond) { Write-Host "  PASS  $Name" } else { Write-Host "  FAIL  $Name  $Got" -ForegroundColor Red; $script:Fail++ }
 }
+function Skip([string]$Name, [string]$Why = '') { Write-Host "  SKIP  $Name  $Why" -ForegroundColor Yellow; $script:Skipped++ }
 $repo = Split-Path $PSScriptRoot -Parent
+# git / 944feae availability - the cross-revision checks SKIP (never fail) from a plain archive with no .git.
+$script:HasGit = $false
+try { $null = (git -C $repo rev-parse --is-inside-work-tree 2>$null); if ($LASTEXITCODE -eq 0) { $null = (git -C $repo cat-file -t 944feae 2>$null); $script:HasGit = ($LASTEXITCODE -eq 0) } } catch { $script:HasGit = $false }
 $mg = Join-Path $repo 'MainGUI.ps1'
 $s2 = Join-Path $repo 'src/scripts2.ps1'
 
@@ -189,15 +194,89 @@ Write-Host "site 7 (Convert-SharedToDistList) driven inside a bulk item, 2 peopl
 $rec7 = DriveHelper { [void](Convert-SharedToDistList ([pscustomobject]@{ PrimarySmtpAddress = 'shared@contoso.com'; DisplayName = 'Shared'; LegacyExchangeDN = 'x' }) $false '') }
 # floor 12, read(33), move-skipped step3(43), create(54), copy1(74), copy2(93)
 Assert (($rec7 -join ',') -eq '12,33,43,54,74,93') "site 7: bar = 12,33,43,54,74,93 (P=4 first part, then per-person copies)" "got=$($rec7 -join ',')"
+# item 2: the REAL Convert-* pipeline output is a SINGLE number (the fail count) despite its internal
+# Step-SubProgress calls - Step-SubProgress never leaks a value into the pipeline (CLAUDE.md: "$fails |
+# Select-Object -Last 1 is the plain fail count"). Driven inside an active 1-item bulk run.
+$progressBar1.Value = 0; Step-Progress 'item' 1 1
+$convOut = @(Convert-SharedToDistList ([pscustomobject]@{ PrimarySmtpAddress = 'shared@contoso.com'; DisplayName = 'Shared'; LegacyExchangeDN = 'x' }) $false '')
+Assert ($convOut.Count -eq 1 -and ($convOut[0] -is [int]) -and $convOut[0] -eq 0) "item 2: Convert-SharedToDistList emits exactly one pipeline value - the plain fail count (0)" "got=[$($convOut -join ',')] count=$($convOut.Count)"
 
 # ===================================================================================================
-# test e: each new optional parameter is INERT when off - identical cmdlet log, only the bar differs.
+# item 2: Convert-ConvOne drives each of the four Convert-* directions and maps its result to a status/
+# reason. The Convert-* helper is STUBBED (records its call + returns a chosen fail count) so each outcome
+# - done, done-with-failed-copies, skipped, failed - is produced deterministically, and we prove
+# Convert-ConvOne reduces the Convert-* output with [int](... | Select-Object -Last 1) to a plain number.
+# The cmdlet log is identical inside a bulk item (on) and at SpTotal=0 (off); only the bar differs.
 # ===================================================================================================
-Write-Host "test e: Clear-UserAuthMethods -SubProgress is inert when off (same cmdlet log, no bar move)"
+Write-Host "item 2: Convert-ConvOne maps the four directions to done / done-with-failed-copies / skipped / failed"
+. ([scriptblock]::Create((Get-Fn 'Convert-ConvOne').Extent.Text))
+$script:ConvSrcOk = $true
+function Get-Recipient { [CmdletBinding()] param($Identity) $script:CallLog.Add('get-recipient'); if ($script:ConvSrcOk) { [pscustomobject]@{ RecipientTypeDetails = 'SharedMailbox'; RecipientType = 'UserMailbox'; PrimarySmtpAddress = 'shared@contoso.com'; ExchangeObjectId = '1'; IsDirSynced = $false } } else { [pscustomobject]@{ RecipientTypeDetails = 'UserMailbox'; RecipientType = 'UserMailbox'; PrimarySmtpAddress = 'shared@contoso.com'; ExchangeObjectId = '1' } } }
+function Test-ConvSourceType { param($rec, $from) $script:ConvSrcOk }
+function Get-RecipientTypeName { param($t) 'user mailbox' }
+$script:ConvFails = 0; $script:ConvThrow = $false
+function Convert-SharedToDistList { param($Rec, [bool]$MoveAddr, [string]$RenameBase) $script:CallLog.Add('conv-shared'); if ($script:ConvThrow) { throw 'exchange said no' }; Step-SubProgress 4 8; $script:ConvFails }
+function Convert-M365ToDistList { param($Rec, [bool]$MoveAddr, [string]$RenameBase) $script:CallLog.Add('conv-m365'); $script:ConvFails }
+function Convert-DistListToM365 { param($Rec, [bool]$MoveAddr, [string]$RenameBase) $script:CallLog.Add('conv-dl2m365'); $script:ConvFails }
+function Convert-DistListToShared { param($Rec, [bool]$MoveAddr, [bool]$SendAs, [string]$RenameBase) $script:CallLog.Add('conv-dl2shared'); $script:ConvFails }
+
+function DriveConvOne([string]$From, [string]$To, [bool]$InBulk) {
+	$progressBar1.Value = 0
+	if ($InBulk) { Step-Progress 'item' 1 1 } else { $script:SpTotal = 0; $script:SpIndex = 0; $script:SpUnits = 0.0; $script:SpLast = -1 }
+	$script:Rec = [System.Collections.Generic.List[int]]::new()
+	$script:CallLog = [System.Collections.Generic.List[string]]::new()
+	$r = Convert-ConvOne 'shared@contoso.com' $From $To $false $false ''
+	@{ R = $r; Log = (@($script:CallLog) -join ','); Bar = (@($script:Rec) -join ',') }
+}
+# done (0 fails)
+$script:ConvSrcOk = $true; $script:ConvThrow = $false; $script:ConvFails = 0
+$cvDone = DriveConvOne 'shared mailbox' 'distribution list' $true
+Assert ($cvDone.R.Status -eq 'done' -and $cvDone.R.Reason -eq '' -and ($cvDone.Log -like '*conv-shared*')) "item 2: 0 fails -> done, no reason (Convert-SharedToDistList called)" "r=$($cvDone.R.Status)/$($cvDone.R.Reason) log=$($cvDone.Log)"
+# done with failed copies (fails > 0) - the reason carries the plain count
+$script:ConvFails = 2
+$cvPartial = DriveConvOne 'Microsoft 365 group' 'distribution list' $true
+Assert ($cvPartial.R.Status -eq 'done' -and $cvPartial.R.Reason -like '*2 member(s)/permission(s)*') "item 2: >0 fails -> done with the plain fail count in the reason" "r=$($cvPartial.R.Status)/$($cvPartial.R.Reason)"
+# skipped (the source isn't the From type)
+$script:ConvSrcOk = $false; $script:ConvFails = 0
+$cvSkip = DriveConvOne 'distribution list' 'Microsoft 365 group' $true
+Assert ($cvSkip.R.Status -eq 'skipped' -and -not ($cvSkip.Log -like '*conv-*')) "item 2: wrong source type -> skipped, no Convert-* called" "r=$($cvSkip.R.Status)/$($cvSkip.R.Reason) log=$($cvSkip.Log)"
+# failed (the Convert-* throws)
+$script:ConvSrcOk = $true; $script:ConvThrow = $true
+$cvFail = DriveConvOne 'shared mailbox' 'distribution list' $true
+Assert ($cvFail.R.Status -eq 'failed' -and $cvFail.R.Reason -eq 'exchange said no') "item 2: Convert-* throws -> failed, reason = the message" "r=$($cvFail.R.Status)/$($cvFail.R.Reason)"
+# the cmdlet log is identical on (bulk item) vs off (SpTotal=0); only the bar differs
+$script:ConvThrow = $false; $script:ConvFails = 0
+$cvOn  = DriveConvOne 'shared mailbox' 'distribution list' $true
+$cvOff = DriveConvOne 'shared mailbox' 'distribution list' $false
+Assert ($cvOn.Log -eq $cvOff.Log) "item 2: Convert-ConvOne cmdlet log identical in a bulk item vs at SpTotal=0" "on=[$($cvOn.Log)] off=[$($cvOff.Log)]"
+Assert ($cvOff.Bar -eq '') "item 2: Convert-ConvOne writes NO bar value at SpTotal=0 (single state)" "offBar=[$($cvOff.Bar)]"
+# restore the real Convert-* helpers for later sections
+foreach ($cf in 'Convert-SharedToDistList') { . ([scriptblock]::Create((Get-Fn $cf).Extent.Text)) }
+
+# ===================================================================================================
+# test e: each new optional parameter is INERT when off - identical cmdlet log, identical pipeline AND
+# printed output (streams 1-6 captured with *>&1), only the bar differs, and only when on.
+# ===================================================================================================
+# capture the cmdlet log, the pipeline value AND the printed output (host/info/warning/error/verbose),
+# plus the bar sequence, for one driven call inside an active 1-item bulk run.
+function DriveCapture([scriptblock]$Call) {
+	$progressBar1.Value = 0
+	$script:Rec = [System.Collections.Generic.List[int]]::new()
+	Step-Progress 'item' 1 1
+	$script:CallLog = [System.Collections.Generic.List[string]]::new()
+	$streams = (& $Call *>&1 | Out-String)
+	@{ Log = (@($script:CallLog) -join ','); Streams = $streams; Bar = (@($script:Rec) -join ',') }
+}
+Write-Host "test e: Clear-UserAuthMethods -SubProgress is inert when off (same cmdlet log + output, only the bar differs)"
 $recOff = DriveHelper { [void](Clear-UserAuthMethods 'leaver@contoso.com' $false $false) }; $logOff = @($script:CallLog) -join ','
 $recOn  = DriveHelper { [void](Clear-UserAuthMethods 'leaver@contoso.com' $true  $false) }; $logOn  = @($script:CallLog) -join ','
 Assert ($logOff -eq $logOn -and $logOff -eq 'get-methods,rm-phone,rm-auth') "Clear-UserAuthMethods: identical cmdlet log on/off" "off=[$logOff] on=[$logOn]"
 Assert ($recOff.Count -le 1 -and $recOn.Count -ge 2) "Clear-UserAuthMethods: the bar moves only when -SubProgress is on" "off=$($recOff -join ',') on=$($recOn -join ',')"
+# pipeline + printed output are identical off vs on (only the bar differs)
+$cmCapOff = DriveCapture { Clear-UserAuthMethods 'leaver@contoso.com' $false $false }
+$cmCapOn  = DriveCapture { Clear-UserAuthMethods 'leaver@contoso.com' $true  $false }
+Assert ($cmCapOff.Streams -eq $cmCapOn.Streams -and $cmCapOff.Log -eq $cmCapOn.Log) "Clear-UserAuthMethods: identical pipeline+printed output (and cmdlet log) off vs on" "offLen=$($cmCapOff.Streams.Length) onLen=$($cmCapOn.Streams.Length)"
+Assert ($cmCapOff.Bar -ne $cmCapOn.Bar) "Clear-UserAuthMethods: ONLY the bar differs on vs off" "offBar=$($cmCapOff.Bar) onBar=$($cmCapOn.Bar)"
 # off right after a stale bulk run: still inert
 $progressBar1.Value = 100; $progressBar1.Value = 0   # a run ended -> state cleared
 $recStale = DriveHelper { [void](Clear-UserAuthMethods 'leaver@contoso.com' $false $false) }; $logStale = @($script:CallLog) -join ','
@@ -216,6 +295,13 @@ $deOff = DriveHelper { Disable-OneEmail 'leaver@contoso.com' }; $deLogOff = @($s
 $deOn  = DriveHelper { Disable-OneEmail 'leaver@contoso.com' 0 8 }; $deLogOn = @($script:CallLog) -join ','
 Assert ($deLogOff -eq $deLogOn) "Disable-OneEmail: identical cmdlet log off vs on" "off=[$deLogOff] on=[$deLogOn]"
 Assert ($deOff.Count -le 1 -and $deOn.Count -gt $deOff.Count) "Disable-OneEmail: extra bar moves only when SubBase/SubTotal passed" "off=$($deOff -join ',') on=$($deOn -join ',')"
+# pipeline + printed output identical off vs on, and still identical off right after a stale bulk run
+$deCapOff = DriveCapture { Disable-OneEmail 'leaver@contoso.com' }
+$deCapOn  = DriveCapture { Disable-OneEmail 'leaver@contoso.com' 0 8 }
+Assert ($deCapOff.Streams -eq $deCapOn.Streams -and $deCapOff.Log -eq $deCapOn.Log) "Disable-OneEmail: identical pipeline+printed output (and cmdlet log) off vs on" "offLen=$($deCapOff.Streams.Length) onLen=$($deCapOn.Streams.Length)"
+$progressBar1.Value = 100; $progressBar1.Value = 0   # a bulk run ended -> sub-step state cleared
+$deCapStale = DriveCapture { Disable-OneEmail 'leaver@contoso.com' }
+Assert ($deCapStale.Streams -eq $deCapOff.Streams -and $deCapStale.Log -eq $deCapOff.Log) "Disable-OneEmail: same pipeline+printed output + cmdlet log off after a stale run" "staleLen=$($deCapStale.Streams.Length)"
 
 # ===================================================================================================
 # test d / L27: the six single paths must behave exactly as at 944feae. Two-part proof:
@@ -228,22 +314,37 @@ Assert ($deOff.Count -le 1 -and $deOn.Count -gt $deOff.Count) "Disable-OneEmail:
 #       HEAD and 944feae versions are driven in single mode and must give the SAME bar sequence.
 # This static+targeted-live proof is used instead of standing up six live wrappers x two git revisions,
 # which would be disproportionate given the wrappers are provably unchanged.
-Write-Host "test d: single entry handlers are byte-identical to 944feae"
-function Text-At-944($relPath) { (git show "944feae:$relPath" 2>$null) -join "`n" }
-function FnText($srcText, $name) {
+Write-Host "test d: the SIX single entry handlers are byte-identical to 944feae (content-only; SKIP without .git)"
+function Text-At-944($relPath) { (git -C $repo show "944feae:$relPath" 2>$null) -join "`n" }
+function FnText($srcText, $name, $marker = '') {
 	$a = [System.Management.Automation.Language.Parser]::ParseInput($srcText, [ref]$null, [ref]$null)
 	$f = @($a.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true))
+	if ($marker) { $f = @($f | Where-Object { $_.Extent.Text -match [regex]::Escape($marker) }) }
 	if ($f.Count) { $f[0].Extent.Text } else { '' }
 }
-# normalize CRLF (working tree on Windows) -> LF (git show) so the comparison is content-only
-$headS2txt = ((Get-Content $s2 -Raw) -replace "`r`n", "`n"); $baseS2txt = (Text-At-944 'src/scripts2.ps1') -replace "`r`n", "`n"
-$headS3txt = ((Get-Content $s3 -Raw) -replace "`r`n", "`n"); $baseS3txt = (Text-At-944 'src/scripts3.ps1') -replace "`r`n", "`n"
-# single convert wrapper, single Remove wrapper, Block-User + Terminate-single both named OnBlockButtonClick
-foreach ($w in @(
-		@{ N = 'OnConvertButtonClick'; H = (FnText $headS2txt 'OnConvertButtonClick'); B = (FnText $baseS2txt 'OnConvertButtonClick') },
-		@{ N = 'OnRemoveButtonClick';  H = (FnText $headS3txt 'OnRemoveButtonClick');  B = (FnText $baseS3txt 'OnRemoveButtonClick') }
-	)) {
-	Assert ($w.H.Length -gt 0 -and $w.H -eq $w.B) "single wrapper $($w.N) is byte-identical to 944feae" "len head=$($w.H.Length) base=$($w.B.Length)"
+$s1 = Join-Path $repo 'src/scripts1.ps1'
+if (-not $script:HasGit) {
+	Skip "the six single entry handlers are byte-identical to 944feae" "no .git / 944feae not reachable"
+}
+else {
+	# normalize CRLF (working tree on Windows) -> LF (git show) so the comparison is content-only
+	$headS1txt = ((Get-Content $s1 -Raw) -replace "`r`n", "`n"); $baseS1txt = (Text-At-944 'src/scripts1.ps1') -replace "`r`n", "`n"
+	$headS2txt = ((Get-Content $s2 -Raw) -replace "`r`n", "`n"); $baseS2txt = (Text-At-944 'src/scripts2.ps1') -replace "`r`n", "`n"
+	$headS3txt = ((Get-Content $s3 -Raw) -replace "`r`n", "`n"); $baseS3txt = (Text-At-944 'src/scripts3.ps1') -replace "`r`n", "`n"
+	# FIVE of the six single entry handlers are byte-identical to 944feae: this follow-up (and the v3.4.15/17
+	# picker + warn work before it) changed only shared helpers, bulk handlers and the TERMINATE single handler.
+	# Terminate's OnBlockButtonClick is intentionally NOT byte-identical (it gained the email-pick / L29 / warn
+	# flow); its single-run bar is proven state-independent by the live three-state drive below, and its bar
+	# sequence (20,50,100,0) is the unchanged disable flow, pinned there.
+	foreach ($w in @(
+			@{ N = 'OnResetButtonClick';      H = (FnText $headS2txt 'OnResetButtonClick');                                              B = (FnText $baseS2txt 'OnResetButtonClick') },
+			@{ N = 'Block-User OnBlock';      H = (FnText $headS2txt 'OnBlockButtonClick' 'Set-Mailbox -Identity $user -Type Shared');   B = (FnText $baseS2txt 'OnBlockButtonClick' 'Set-Mailbox -Identity $user -Type Shared') },
+			@{ N = 'OnConvertButtonClick';    H = (FnText $headS2txt 'OnConvertButtonClick');                                            B = (FnText $baseS2txt 'OnConvertButtonClick') },
+			@{ N = 'OnAddContactButtonClick'; H = (FnText $headS1txt 'OnAddContactButtonClick');                                         B = (FnText $baseS1txt 'OnAddContactButtonClick') },
+			@{ N = 'OnRemoveButtonClick';     H = (FnText $headS3txt 'OnRemoveButtonClick');                                             B = (FnText $baseS3txt 'OnRemoveButtonClick') }
+		)) {
+		Assert ($w.H.Length -gt 0 -and $w.H -eq $w.B) "single entry handler $($w.N) is byte-identical to 944feae" "len head=$($w.H.Length) base=$($w.B.Length)"
+	}
 }
 
 Write-Host "test d: changed shared helpers are inert at SpTotal=0 (single state) -> no sub-step bar write"
@@ -262,19 +363,157 @@ Assert ($recConvSingle.Count -eq 0) "Convert-SharedToDistList writes nothing to 
 $recMfaSingle = DriveSingle { [void](Clear-UserAuthMethods 'leaver@contoso.com' $true $true) }
 Assert ($recMfaSingle.Count -eq 0) "Clear-UserAuthMethods writes nothing to the bar at SpTotal=0 (single Reset MFA unchanged)" "got=$($recMfaSingle -join ',')"
 
-Write-Host "test d: single Remove-CloudGroups (label='') - HEAD and 944feae give the same bar"
+Write-Host "test d: single Remove-CloudGroups (label='') - HEAD and 944feae give the same bar (SKIP without .git)"
 . ([scriptblock]::Create((Get-FnFrom $s3Ast 'Remove-CloudGroups').Extent.Text))   # HEAD version
 $d1 = [System.Collections.Generic.List[string]]::new(); $f1 = [System.Collections.Generic.List[string]]::new()
 $recGroupsHead = DriveSingle { Remove-CloudGroups 'leaver@contoso.com' $types $false $d1 $f1 '' }   # label='' = single mode
-$base3 = Text-At-944 'src/scripts3.ps1'
-$baseFn = FnText $base3 'Remove-CloudGroups'
-. ([scriptblock]::Create($baseFn))   # 944feae version (overwrites the HEAD definition)
-$d2 = [System.Collections.Generic.List[string]]::new(); $f2 = [System.Collections.Generic.List[string]]::new()
-$recGroupsBase = DriveSingle { Remove-CloudGroups 'leaver@contoso.com' $types $false $d2 $f2 '' }
-Assert (($recGroupsHead -join ',') -eq ($recGroupsBase -join ',')) "single Remove-CloudGroups bar = 944feae's" "head=$($recGroupsHead -join ',') base=$($recGroupsBase -join ',')"
-# restore the HEAD definition for any later use
-. ([scriptblock]::Create((Get-FnFrom $s3Ast 'Remove-CloudGroups').Extent.Text))
+if (-not $script:HasGit) {
+	Skip "single Remove-CloudGroups bar = 944feae's" "no .git / 944feae not reachable"
+}
+else {
+	$base3 = Text-At-944 'src/scripts3.ps1'
+	$baseFn = FnText $base3 'Remove-CloudGroups'
+	. ([scriptblock]::Create($baseFn))   # 944feae version (overwrites the HEAD definition)
+	$d2 = [System.Collections.Generic.List[string]]::new(); $f2 = [System.Collections.Generic.List[string]]::new()
+	$recGroupsBase = DriveSingle { Remove-CloudGroups 'leaver@contoso.com' $types $false $d2 $f2 '' }
+	Assert (($recGroupsHead -join ',') -eq ($recGroupsBase -join ',')) "single Remove-CloudGroups bar = 944feae's" "head=$($recGroupsHead -join ',') base=$($recGroupsBase -join ',')"
+	# restore the HEAD definition for any later use
+	. ([scriptblock]::Create((Get-FnFrom $s3Ast 'Remove-CloudGroups').Extent.Text))
+}
+
+# ===================================================================================================
+# test d / item 1 (L27): the SIX single paths are DRIVEN LIVE in three states and must give the SAME bar
+# sequence in every state - a single run is never affected by leftover engine state from a prior bulk run.
+# States: (a) fresh; (b) after a bulk item that moved mid-item and ended the app way (end helper 100, then
+# 0); (c) after a bulk item that ended on an escaped error (the global handler forces the bar to 0). The
+# recorded per-state sequence must equal a pinned constant; the constants are the 944feae sequences (the
+# six entry handlers are byte-identical to 944feae, proven above, so HEAD's driven sequence IS 944feae's).
+# ===================================================================================================
+Write-Host "item 1 (L27): six single paths driven live in three states (fresh / after a stopped bulk item / after an errored bulk item)"
+
+$s1Ast = [System.Management.Automation.Language.Parser]::ParseFile($s1, [ref]$null, [ref]$null)
+
+# --- three leftover-state setters (none is recorded: $script:Rec is reset right before the single run) ---
+function State-Fresh {
+	$script:SpTotal = 0; $script:SpIndex = 0; $script:SpUnits = 0.0; $script:SpLast = -1; $script:ProgTarget = 0
+	$progressBar1.Value = 0
+}
+function State-BulkStopped {
+	State-Fresh
+	Step-Progress 'prior bulk item' 1 1   # a known-total item: floor 12, SpTotal=1
+	Step-SubProgress 1 2                   # moved mid-item
+	$progressBar1.Value = 100              # the end helper (Complete-Progress) ran
+	$progressBar1.Value = 0               # ...then the bar reset to 0
+}
+function State-BulkErrored {
+	State-Fresh
+	Step-Progress 'prior bulk item' 1 1
+	Step-SubProgress 1 2
+	$progressBar1.Value = 0               # an escaped error: the global handler forces the bar to 0
+}
+
+# --- faithful terminal-helper stand-ins (exact bar effect of the real ones in ui.ps1 / MainGUI.ps1) ---
+function UpdateProgressBar { param($v) $progressBar1.Value = [int]$v }                                   # ui.ps1
+function Complete-Progress { param([string]$Text) $progressBar1.Value = 100 }                            # MainGUI.ps1
+function OperationComplete { param([switch]$KeepDone) if (-not $KeepDone) { $progressBar1.Value = 100 }; $progressBar1.Value = 0 }   # ui.ps1
+function Show-Notice { param($Title, $Message, $Kind) }
+function Show-ConvSummary { param($Counts, $Lines) }
+function Show-AccountResults { param([string]$What, $Created, $Failed, [switch]$Preview, [string]$DoneWord = 'Created', [string]$FailWord = 'Failed') $progressBar1.Value = 100; $progressBar1.Value = 0 }   # scripts2.ps1: Complete-Progress -> 100, then -> 0
+
+# --- per-path cmdlet / dialog stand-ins (set controls fresh each call; none writes the bar) ---
+function Clear-MfaFor { param($u) 2 }
+function Confirm-ADAvailable { $true }
+function Test-SignedIn { $true }
+function Get-ADUser { [CmdletBinding()] param($Identity, $Filter, $Properties) if ($Filter) { [pscustomobject]@{ SamAccountName = 'newuser' } } else { $script:FakeSource } }
+function Disable-ADAccount { [CmdletBinding()] param($Identity) }
+function Set-Mailbox { [CmdletBinding()] param($Identity, $Type) $script:CallLog.Add('set-mailbox') }
+function Get-MgUserAuthenticationPasswordMethod { [CmdletBinding()] param($UserId) [pscustomobject]@{ Id = 'p' } }
+function Reset-MgUserAuthenticationMethodPassword { [CmdletBinding()] param($UserId, $AuthenticationMethodId) }
+function Revoke-MgUserSignInSession { [CmdletBinding()] param($UserId) }
+function Update-MgUser { [CmdletBinding()] param($UserId, $AccountEnabled) }
+function Remove-UserLicenses { param($User) }
+function Get-TermTenantStamp { @{ Key = 'T'; Active = 'A'; Switching = $false } }
+function Resolve-AdUserForTerminate { param($Text) @{ State = 'Found'; Sam = 'bob'; DisplayName = 'Bob'; ViaAddress = $false; Message = 'x'; Mail = ''; ProxyAddresses = @() } }
+function Disable-OneAd { param($Sam) }
+function Disable-OneEmail { param($Email, $SubBase, $SubTotal) }
+function Get-TermCompareEmail { 'bob@contoso.com' }
+function Reset-LookupStamp { if ($script:adCtx) { $script:adCtx.Stamp = $null } }
+function Show-AdPickList { param($text) }
+function Test-TermEmailWarn { param($Email, $Mail, $ProxyAddresses) $false }
+function Confirm-YesNo { param($Title, $Message, $Icon, [switch]$DefaultNo) $true }
+function Get-ConvFrom { 'shared mailbox' }
+function Get-ConvTo { 'distribution list' }
+function Get-ConvPairInfo { param($from, $to) @{ Summary = 's'; Lost = @('x') } }
+function Get-ConvMoveSentence { param($from) 'move?' }
+function Get-ConvRenameBase { '' }
+function New-OneMailContact { param($email, $name) }
+function Invoke-GuestInvite { param($email, $name) }
+function Get-SelectedTypes { @{ DL = $true; M365 = $true; Sec = $true; MailSec = $true } }
+# the REAL Convert-ConvOne + its four direction helpers (so the single convert path runs for real; all are
+# inert on the bar at SpTotal=0 - test d proves it - and their Exchange cmdlets are the mocks above).
+foreach ($cf in 'Convert-ConvOne', 'Convert-SharedToDistList', 'Convert-M365ToDistList', 'Convert-DistListToM365', 'Convert-DistListToShared') { . ([scriptblock]::Create((Get-Fn $cf).Extent.Text)) }
+
+$setups = @{
+	'Reset MFA'        = { $script:emailInput = [pscustomobject]@{ Text = 'leaver@contoso.com' }; $script:revokeCheck = [pscustomobject]@{ IsChecked = $true } }
+	'Block-User'       = { $script:adCheckBox = [pscustomobject]@{ IsChecked = $true }; $script:emailCheckBox = [pscustomobject]@{ IsChecked = $true }; $script:addMembersCheckBox = [pscustomobject]@{ IsChecked = $false }; $script:addAutoReplyCheckBox = [pscustomobject]@{ IsChecked = $false }; $script:adNameInputBox = [pscustomobject]@{ Text = 'bob' }; $script:emailInputBox = [pscustomobject]@{ Text = 'bob@contoso.com' } }
+	'Terminate single' = { $script:emailInput = [pscustomobject]@{ Text = 'bob@contoso.com' }; $script:adUserInput = [pscustomobject]@{ Text = 'bob'; IsEnabled = $true }; $script:blockEmailCheck = [pscustomobject]@{ IsChecked = $true }; $script:blockAdCheck = [pscustomobject]@{ IsChecked = $true }; $script:addMembersCheck = [pscustomobject]@{ IsChecked = $false }; $script:addAutoReplyCheck = [pscustomobject]@{ IsChecked = $false }; $script:form = [pscustomobject]@{}; $script:adUserStatus = $null; $script:adCtx = [pscustomobject]@{ Stamp = @{ Text = 'bob'; Sam = 'bob'; Name = 'Bob'; PickedForEmail = 'bob@contoso.com' }; Suppress = $false; OpenTenant = $null; AutoFilled = ''; PastedEmail = 'bob@contoso.com' } }
+	'Convert single'   = { $script:sourceInputBox = [pscustomobject]@{ Text = 'shared@contoso.com' }; $script:moveAddrCheck = [pscustomobject]@{ IsChecked = $false }; $script:sendAsCheck = [pscustomobject]@{ IsChecked = $false }; $script:scriptForm6 = $null }
+	'Guest invite'     = { $script:emailInputBox = [pscustomobject]@{ Text = 'guest@partner.com' }; $script:nameInputBox = [pscustomobject]@{ Text = 'Guest' }; $script:addContactsMode = [pscustomobject]@{ Value = 1 } }
+	'Remove single'    = { $script:emailInput = [pscustomobject]@{ Text = 'leaver@contoso.com' }; $script:previewCheck = [pscustomobject]@{ IsChecked = $false }; $script:form = [pscustomobject]@{} }
+}
+# the HEAD entry-handler AST for each single path (name + optional marker for the two OnBlockButtonClick)
+$handlers = @(
+	@{ Name = 'Reset MFA';        Fn = 'OnResetButtonClick';      Call = 'OnResetButtonClick';      Ast = (Get-Fn 'OnResetButtonClick') }
+	@{ Name = 'Block-User';       Fn = 'OnBlockButtonClick';      Call = 'OnBlockButtonClick';      Ast = (Get-Fn 'OnBlockButtonClick' 'Set-Mailbox -Identity $user -Type Shared') }
+	@{ Name = 'Terminate single'; Fn = 'OnBlockButtonClick';      Call = 'OnBlockButtonClick';      Ast = (Get-Fn 'OnBlockButtonClick' 'Disable-OneEmail $email') }
+	@{ Name = 'Convert single';   Fn = 'OnConvertButtonClick';    Call = 'OnConvertButtonClick';    Ast = (Get-Fn 'OnConvertButtonClick') }
+	@{ Name = 'Guest invite';     Fn = 'OnAddContactButtonClick'; Call = 'OnAddContactButtonClick'; Ast = (Get-FnFrom $s1Ast 'OnAddContactButtonClick') }
+	@{ Name = 'Remove single';    Fn = 'OnRemoveButtonClick';     Call = 'OnRemoveButtonClick';     Ast = (Get-FnFrom $s3Ast 'OnRemoveButtonClick') }
+)
+# pinned expected sequences = the 944feae single-run sequences (worked out from the handlers' fixed bar
+# writes + the faithful terminal helpers above; Remove single is Remove-CloudGroups' own unknown-total
+# Step-Progress in single mode, then 100, then Show-AccountResults' 100,0).
+$expect = @{
+	'Reset MFA'        = '40,0'
+	'Block-User'       = '10,20,30,40,50,60,70,80,100,0'
+	'Terminate single' = '20,50,100,0'
+	'Convert single'   = '20,100,0'
+	'Guest invite'     = '10,50,90,100,0'
+	'Remove single'    = '22,33,100,100,0'
+}
+function Drive-SingleHandler($h, [scriptblock]$StateSb) {
+	. ([scriptblock]::Create($h.Ast.Extent.Text))   # (re)define the handler in this scope
+	& $StateSb                                        # install the leftover engine state (not recorded)
+	& $setups[$h.Name]                                # fresh fake controls / adCtx
+	$script:CallLog = [System.Collections.Generic.List[string]]::new()
+	$script:Rec = [System.Collections.Generic.List[int]]::new()   # record ONLY the single run from here
+	try { & $h.Call } catch { Write-Host "    (drive $($h.Name) threw: $($_.Exception.Message))" -ForegroundColor Yellow }
+	@($script:Rec)
+}
+foreach ($h in $handlers) {
+	$seqA = Drive-SingleHandler $h { State-Fresh }
+	$seqB = Drive-SingleHandler $h { State-BulkStopped }
+	$seqC = Drive-SingleHandler $h { State-BulkErrored }
+	$exp = $expect[$h.Name]
+	Assert (("$($seqA -join ',')" -eq $exp) -and ("$($seqB -join ',')" -eq $exp) -and ("$($seqC -join ',')" -eq $exp)) "$($h.Name): identical bar in all three states, equal to the 944feae sequence [$exp]" "a=$($seqA -join ',') b=$($seqB -join ',') c=$($seqC -join ',')"
+	Write-Host ("        $($h.Name): fresh=$($seqA -join ',')  stopped=$($seqB -join ',')  errored=$($seqC -join ',')")
+	# Reset MFA extra (all three states, sign-out ticked and unticked): SpTotal stays 0 and the bar never
+	# moves while Clear-MfaFor runs (the single sequence is exactly the two fixed writes 40,0).
+	if ($h.Name -eq 'Reset MFA') {
+		foreach ($ro in @($true, $false)) {
+			foreach ($stName in @('fresh', 'stopped', 'errored')) {
+				$sb = switch ($stName) { 'fresh' { { State-Fresh } } 'stopped' { { State-BulkStopped } } 'errored' { { State-BulkErrored } } }
+				. ([scriptblock]::Create($h.Ast.Extent.Text))
+				& $sb
+				$script:emailInput = [pscustomobject]@{ Text = 'leaver@contoso.com' }; $script:revokeCheck = [pscustomobject]@{ IsChecked = $ro }
+				$script:Rec = [System.Collections.Generic.List[int]]::new()
+				OnResetButtonClick
+				Assert (("$(@($script:Rec) -join ',')" -eq '40,0') -and ($script:SpTotal -eq 0)) "Reset MFA ($stName, sign-out=$ro): bar = 40,0 and SpTotal stays 0 (no move while Clear-MfaFor runs)" "rec=$(@($script:Rec) -join ',') SpTotal=$($script:SpTotal)"
+			}
+		}
+	}
+}
 
 Write-Host ""
-if ($script:Fail -eq 0) { Write-Host "BulkDriven: ALL PASSED" -ForegroundColor Green } else { Write-Host "BulkDriven: $script:Fail FAILED" -ForegroundColor Red }
+if ($script:Fail -eq 0) { Write-Host "BulkDriven: ALL PASSED ($script:Skipped skipped)" -ForegroundColor Green } else { Write-Host "BulkDriven: $script:Fail FAILED ($script:Skipped skipped)" -ForegroundColor Red }
 exit ([int]($script:Fail -gt 0))

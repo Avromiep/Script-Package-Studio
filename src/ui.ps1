@@ -1696,6 +1696,48 @@ function Confirm-ADAvailable {
 	return $false
 }
 
+# ----- Set-UserAccountState (v3.4.19): the "Enable / Disable AD account" tool's read-only helpers -----
+# Type-ahead finder for the dropdown: an ANR name/username search (same shape as Get-ADUserMatches) that
+# returns PICKER rows (so Enable-ADUserAutocomplete -PassThru can show + pick them). Read-only: the ONLY
+# cmdlet it calls is Get-ADUser. On a problem it returns ONE info row (greyed, not pickable), never a throw
+# and never "not found" for an AD/connection error. No name, username or identifier is written to any log.
+# Rows: @{ Name; Sam; Upn; Enabled; QueryText; IsInfo; Pickable; Reason; Tag }.
+function Find-AdUsersForEnableDisable([string]$Text) {
+	$t = "$Text".Trim()
+	if ($t.Length -lt 2) { return @() }   # too short: no list, never "not found"
+	function InfoRow([string]$Reason) { [pscustomobject]@{ Name = ''; Sam = ''; Upn = ''; Enabled = $true; QueryText = $t; IsInfo = $true; Pickable = $false; Reason = $Reason; Tag = '' } }
+	if (-not (Test-ADModule)) { return @(InfoRow "Couldn't check AD: the Active Directory module isn't available.") }
+	$esc = $t -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29' -replace '/', '\2f'
+	$res = @()
+	try { $res = @(Get-ADUser -LDAPFilter "(anr=$esc)" -ResultSetSize 12 -Properties DisplayName, SamAccountName, UserPrincipalName, mail, Enabled -ErrorAction Stop) }
+	catch { return @(InfoRow "Couldn't check AD ($($_.Exception.GetType().Name)).") }
+	if (-not $res.Count) { return @(InfoRow 'No AD user found for that') }
+	$ic = [System.StringComparison]::OrdinalIgnoreCase
+	$rows = foreach ($u in $res) {
+		$nm = if ("$($u.DisplayName)".Trim()) { "$($u.DisplayName)" } else { "$($u.Name)" }
+		$up = if ("$($u.UserPrincipalName)".Trim()) { "$($u.UserPrincipalName)" } elseif ("$($u.mail)".Trim()) { "$($u.mail)" } else { '' }
+		[pscustomobject]@{ Name = $nm; Sam = "$($u.SamAccountName)"; Upn = $up; Enabled = [bool]$u.Enabled; QueryText = $t; IsInfo = $false; Pickable = $true; Reason = ''; Tag = '' }
+	}
+	return @($rows | Sort-Object @{ Expression = { if ("$($_.Name)".StartsWith($t, $ic) -or "$($_.Sam)".StartsWith($t, $ic)) { 0 } else { 1 } } }, Name | Select-Object -First 12)
+}
+
+# Read the current enabled / locked-out state of ONE account, EXACTLY by sAMAccountName. Read-only (one
+# Get-ADUser, -ResultSetSize 1, exact -Filter with the single quote doubled - never -Identity, a wildcard
+# or an LDAP filter built from raw text). Fails CLOSED: a thrown AD/connection error returns Found=$false
+# with Error set (so the caller never treats "couldn't read" as a safe state and never changes anything).
+# Returns @{ Found; Sam; Name; Enabled; LockedOut; Error }.
+function Read-AdAccountStatus([string]$Sam) {
+	$s = "$Sam".Trim()
+	if (-not $s) { return @{ Found = $false; Sam = ''; Name = ''; Enabled = $false; LockedOut = $false; Error = 'no username' } }
+	$q = $s.Replace("'", "''")
+	try {
+		$u = @(Get-ADUser -Filter "SamAccountName -eq '$q'" -ResultSetSize 1 -Properties DisplayName, Enabled, LockedOut -ErrorAction Stop)
+		if (-not $u.Count) { return @{ Found = $false; Sam = ''; Name = ''; Enabled = $false; LockedOut = $false; Error = '' } }
+		$nm = if ("$($u[0].DisplayName)".Trim()) { "$($u[0].DisplayName)" } else { "$($u[0].Name)" }
+		return @{ Found = $true; Sam = "$($u[0].SamAccountName)"; Name = $nm; Enabled = [bool]$u[0].Enabled; LockedOut = [bool]$u[0].LockedOut; Error = '' }
+	} catch { return @{ Found = $false; Sam = ''; Name = ''; Enabled = $false; LockedOut = $false; Error = "$($_.Exception.Message)" } }
+}
+
 # Read-only, EXACT Active Directory lookup for the Terminate dialog's "AD user" box (v3.4.13). Takes a
 # typed username OR a pasted email address, proves it maps to exactly one real account, and returns a
 # small result the dialog shows and that gates the disable. It NEVER changes anything: the only AD cmdlet

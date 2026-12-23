@@ -447,7 +447,7 @@ foreach ($f in $files) {
 }
 # Frozen inventory (prefix-name matches include our own New-AD*/New-Add* helper calls - this list only has
 # to stay STABLE; any add/remove of an AD-touching function trips it so it gets re-reviewed).
-$expectedInv = @('<top>','Add-Contacts','Block-User','CreateADAccounts','CreateAccounts','Disable-OneAd','Find-AdUsersForTerminatePick','New-ADAccounts','New-ADAndEmailAccounts','OnBlockButtonClick','OnRunButtonClick','Resolve-AdUserForTerminate','Set-ACLPermissions','Terminate-Disable-ADAndEmailAccounts','Test-ADModule')
+$expectedInv = @('<top>','Add-Contacts','Block-User','CreateADAccounts','CreateAccounts','Disable-OneAd','Disable-OneAdAccount','Enable-OneAdAccount','Find-AdUsersForEnableDisable','Find-AdUsersForTerminatePick','New-ADAccounts','New-ADAndEmailAccounts','OnBlockButtonClick','OnRunButtonClick','Read-AdAccountStatus','Resolve-AdUserForTerminate','Set-ACLPermissions','Set-UserAccountState','Terminate-Disable-ADAndEmailAccounts','Test-ADModule')
 $foundArr = @($found)
 $missing = @($expectedInv | Where-Object { $foundArr -notcontains $_ })
 $extra = @($foundArr | Where-Object { $expectedInv -notcontains $_ })

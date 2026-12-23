@@ -1,4 +1,4 @@
-﻿$version = "v3.4.18"
+﻿$version = "v3.4.19"
 # Script-Package GUI - WPF, styled with the BatchAV Studio design system.
 # All script logic and cmdlet calls are unchanged; only the UI layer moved
 # from WinForms to WPF (src/ui.ps1 + src/scripts*.ps1 + src/xaml/Styles.xaml).
@@ -155,6 +155,7 @@ try {
 . (Join-Path $script:SrcDir 'scripts1.ps1')
 . (Join-Path $script:SrcDir 'scripts2.ps1')
 . (Join-Path $script:SrcDir 'scripts3.ps1')
+. (Join-Path $script:SrcDir 'vault.ps1')
 . (Join-Path $script:SrcDir 'scripts4.ps1')
 
 # ---- main window ---------------------------------------------------------------
@@ -1484,6 +1485,10 @@ function Add-UiLog([string]$Text, [string]$Color = '') {
 	while ($doc.Blocks.Count -gt 500) { $doc.Blocks.Remove($doc.Blocks.FirstBlock) }
 	$script:UI.LogCountText.Text = "$($doc.Blocks.Count) entries"
 	if ($script:UI.LogList.IsVisible) { $script:UI.LogList.ScrollToEnd() }
+	# v3.4.19: mirror every on-screen line to the combined on-disk log so the regular Logs section shows
+	# EVERYTHING across app restarts, not just this session. Email addresses are masked on the way to disk
+	# (the no-addresses-to-disk rule) and the write never throws out into the UI. The seed-load suppresses it.
+	if (-not $script:SuppressAllLog) { Write-SpsAllLog $full }
 }
 
 function Write-Host {
@@ -1503,6 +1508,94 @@ function Write-Host {
 	Microsoft.PowerShell.Utility\Write-Host @fwd
 	$color = if ($PSBoundParameters.ContainsKey('ForegroundColor')) { [string]$ForegroundColor } else { '' }
 	try { Add-UiLog ([string]"$Object") $color } catch {}
+}
+
+# ---- run history on disk (v3.4.19) ------------------------------------------------
+# Logs used to OVERWRITE each run. Now each script's own Logs\<Script>.txt APPENDS (history builds up), a
+# run header (time + Windows operator + tenant) is stamped at the top of every run, and EVERYTHING also goes
+# to one combined Logs\_All.log so the on-screen Logs section shows every run across restarts. "By whom" is
+# the Windows user on THIS machine (the tenant can't say which admin). Tenant = its name + id (not an email).
+# No email ADDRESS is ever written to disk here: _All.log masks them, and the headers only carry user/tenant.
+$script:SpsLogDir = Join-Path $PSScriptRoot 'Logs'
+$script:SpsAllLogPath = Join-Path $script:SpsLogDir '_All.log'
+$script:SpsLogCap = 1048576   # 1 MB per file; trimmed (oldest first) past this
+$script:SuppressAllLog = $false
+
+# Trim a log file to its most recent ~60% when it grows past $MaxBytes (keeps history bounded). Fails open.
+function Limit-SpsLogFile([string]$Path, [int]$MaxBytes) {
+	try {
+		if (-not (Test-Path -LiteralPath $Path)) { return }
+		$fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+		if ($fi.Length -le $MaxBytes) { return }
+		$keep = [int]($MaxBytes * 0.6)
+		$all = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+		if ($all.Length -gt $keep) { $all = $all.Substring($all.Length - $keep) }
+		$nl = $all.IndexOf("`n"); if ($nl -ge 0 -and ($nl + 1) -lt $all.Length) { $all = $all.Substring($nl + 1) }
+		Set-Content -LiteralPath $Path -Value ("--- (older entries trimmed) ---`r`n" + $all) -Encoding UTF8 -NoNewline
+	} catch {}
+}
+
+# Append ONE already-formatted line to the combined log, with email addresses masked. Never throws out.
+function Write-SpsAllLog([string]$Line) {
+	try {
+		if (-not $script:SpsLogDir) { return }
+		if (-not (Test-Path -LiteralPath $script:SpsLogDir)) { New-Item -ItemType Directory -Path $script:SpsLogDir -Force -ErrorAction Stop | Out-Null }
+		Limit-SpsLogFile $script:SpsAllLogPath $script:SpsLogCap
+		$masked = $script:LogEmailRegex.Replace("$Line", '***')
+		Add-Content -LiteralPath $script:SpsAllLogPath -Value $masked -Encoding UTF8 -ErrorAction Stop
+	} catch {}
+}
+
+# The per-run header: who ran it (this machine's Windows user), when, and which tenant. No email address.
+function Get-SpsRunStamp {
+	$op = "$env:USERNAME@$env:COMPUTERNAME"
+	$ten = if ($script:ActiveTenant) { "$($script:ActiveTenant.name) ($($script:ActiveTenant.tenantId))" } else { 'not signed in' }
+	return ("===== {0:yyyy-MM-dd HH:mm:ss} | ran by {1} | tenant: {2} =====" -f (Get-Date), $op, $ten)
+}
+
+# Shadow Start-Transcript so EVERY script's log appends (keeps history) instead of overwriting, and so each
+# run is stamped with the operator/tenant header. The real cmdlet is called with -Append forced; the header
+# is Written after it starts, so it lands in the per-script transcript, the Logs drawer and _All.log alike.
+function Start-Transcript {
+	[CmdletBinding()]
+	param(
+		[Parameter(Position = 0)][string]$Path,
+		[string]$LiteralPath,
+		[string]$OutputDirectory,
+		[switch]$Append,
+		[switch]$Force,
+		[switch]$NoClobber,
+		[switch]$IncludeInvocationHeader,
+		[switch]$UseMinimalHeader
+	)
+	$target = if ($Path) { $Path } elseif ($LiteralPath) { $LiteralPath } else { $null }
+	try { if ($script:SpsLogDir -and -not (Test-Path -LiteralPath $script:SpsLogDir)) { New-Item -ItemType Directory -Path $script:SpsLogDir -Force -ErrorAction Stop | Out-Null } } catch {}
+	if ($target) { try { Limit-SpsLogFile $target $script:SpsLogCap } catch {} }
+	$fwd = @{}; foreach ($k in $PSBoundParameters.Keys) { $fwd[$k] = $PSBoundParameters[$k] }
+	$fwd['Append'] = $true
+	# Start-Transcript/Stop-Transcript live in Microsoft.PowerShell.Host (NOT .Utility - that qualifier
+	# silently fails and kills all logging). Qualify it so our own shadow isn't re-entered.
+	try { Microsoft.PowerShell.Host\Start-Transcript @fwd | Out-Null }
+	catch { try { $fwd['Force'] = $true; Microsoft.PowerShell.Host\Start-Transcript @fwd | Out-Null } catch {} }
+	try { Write-Host (Get-SpsRunStamp) } catch {}
+}
+
+# Seed the Logs drawer from the tail of _All.log at startup, so the on-screen Logs section shows earlier
+# sessions too (not just this one). Suppresses the _All.log mirror so seeding doesn't re-write what it reads.
+function Initialize-SpsLogDrawer {
+	try {
+		if (-not $script:UI -or -not $script:UI.LogList) { return }
+		if (-not (Test-Path -LiteralPath $script:SpsAllLogPath)) { return }
+		$tail = @(Get-Content -LiteralPath $script:SpsAllLogPath -Tail 200 -ErrorAction Stop)
+		if (-not $tail.Count) { return }
+		$script:SuppressAllLog = $true
+		$doc = $script:UI.LogList.Document
+		[void]$doc.Blocks.Add((New-LogParagraph '--- earlier sessions (from the combined log) ---' 'TextDimBrush'))
+		foreach ($ln in $tail) { if ("$ln".Trim()) { [void]$doc.Blocks.Add((New-LogParagraph "$ln" 'TextDimBrush')) } }
+		[void]$doc.Blocks.Add((New-LogParagraph '--- this session ---' 'TextDimBrush'))
+		while ($doc.Blocks.Count -gt 500) { $doc.Blocks.Remove($doc.Blocks.FirstBlock) }
+		$script:UI.LogCountText.Text = "$($doc.Blocks.Count) entries"
+	} catch {} finally { $script:SuppressAllLog = $false }
 }
 
 function Set-LogExpanded([bool]$Expanded) {
@@ -1528,6 +1621,8 @@ $script:ScriptCatalog = @(
 	@{ Name = 'Clear-RecycleBin'; Desc = 'Empty all recycle bins on this computer.'; SignIn = $false; Cat = 'System'; Icon = 0xE66D }
 	@{ Name = 'Convert-MailboxOrGroup'; Desc = 'Convert between Microsoft 365 groups, distribution lists and shared mailboxes.'; SignIn = $true; Cat = 'Microsoft 365'; Icon = 0xE16F }
 	@{ Name = 'Terminate-Disable-ADAndEmailAccounts'; Desc = 'Terminate a user: disable AD, convert mailbox to shared, strip licenses/2FA, optional add-members + auto-reply.'; SignIn = $true; Cat = 'Active Directory'; Icon = 0xEEE3 }
+	@{ Name = 'Set-UserAccountState'; Display = 'Enable / Disable AD account'; Desc = 'Search for an AD user, see if the account is disabled or locked out, and enable (unlock) or disable it.'; SignIn = $false; Cat = 'Active Directory'; Icon = 0xE785 }
+	@{ Name = 'Recent-Terminations'; Display = 'Recently terminated users'; Desc = 'See and copy the usernames and emails of recently terminated users. The list is encrypted on this PC and needs a password to open.'; SignIn = $false; Cat = 'Active Directory'; Icon = 0xE81C }
 	@{ Name = 'Enable-Archive'; Desc = 'Enable, jumpstart or auto-expand mailbox archiving.'; SignIn = $true; Cat = 'Microsoft 365'; Icon = 0xE085 }
 	@{ Name = 'Get-UserMemberships'; Display = 'Get-UserMemberships (group & access report)'; Desc = 'List what people belong to - security groups, Teams/M365 groups, distribution lists and Send As mailboxes - side by side with counts and a copy button. Several people at once.'; SignIn = $true; Cat = 'Microsoft 365'; Icon = 0xED75 }
 	@{ Name = 'Install-RequiredModules'; Desc = 'Install the Microsoft.Graph and ExchangeOnlineManagement modules.'; SignIn = $false; Cat = 'App'; Icon = 0xE0DD }
@@ -1559,8 +1654,10 @@ $script:ScriptHelp = @{
 	'Add-TrustedSender' = @{ What = 'Marks an email address or a whole domain as trusted for EVERY mailbox in the tenant, so their messages won''t land in junk.'; Steps = @('Type the address or domain - for example news@vendor.com, or just vendor.com for everything from them.'; 'Click Add. It updates every mailbox, so in a large tenant it can take a while.'); Tip = '' }
 	'Add-UnifiedGroupMember' = @{ What = 'Adds people to a Teams / Microsoft 365 group.'; Steps = @('Type the group, then the person to add. Click Add Member, or Paste List to add many at once.'; 'If you already typed a person in the Member box, Paste List starts with them in step 1. In Add mode, if step 1 still holds only that person, "Load people from a mailbox or group..." adds the loaded people to them without asking whether to replace. While it runs, the bottom of the main window shows the overall progress for the whole run and a second bar that fills up for each person as it works through the current shared mailbox, list or group.'; 'In Paste List, "Load people from a mailbox or group..." loads the people of a shared mailbox, distribution list or Microsoft 365 group into the paste box so you can review them first. It only reads - nothing changes until you press Add All. For a shared mailbox the dropdown picks who to load (Full Access or Send As, both, only Full Access, only Send As). Add All gives everyone Full Access, Send As and Outlook auto-mapping on a shared mailbox target, or adds them as members of a list or group. Hover the (i) icons for details. To give someone the same access as one existing person, use Copy access from a user... on the Add Mailbox Member screen instead.'); Tip = '' }
 	'Block-User' = @{ What = 'Quickly locks someone out: disables their Active Directory and Microsoft 365 sign-in, turns their mailbox into a shared one, resets the password to something random, removes their licenses and 2FA, and signs them out everywhere.'; Steps = @('Type their email and their AD username, and tick what to block (Email, AD).'; 'Optionally give other people access to the now-shared mailbox and set an auto-reply.'; 'Click Block.'); Tip = 'For a full offboarding of someone who has left, use Terminate-Disable-ADAndEmailAccounts instead. If Block AD is ticked, run it on the server. It stops before changing anything if this computer doesn''t have the Active Directory module.' }
+	'Set-UserAccountState' = @{ What = 'Enable or disable one Active Directory account. "Disabled" is the tick on a user''s profile that blocks them from signing in; this screen flips it either way, and Enable also clears a lockout (the temporary lock after too many wrong password tries).'; Steps = @('Start typing a name or username and pick the person from the dropdown - the same search as the Terminate screen.'; 'Their status shows: Enabled or Disabled, and Locked out if they are. The buttons light up for whatever would change something.'; 'Click Disable to block sign-in, or Enable & unlock to let them back in (and clear any lockout). The status refreshes so you can see it took.'); Tip = 'You must pick the person from the list - that is the confirmation, and the account is re-checked the instant before it changes. Disable is reversible: Enable & unlock is right there. Run it on the server (a domain controller); it stops before doing anything if this computer doesn''t have the Active Directory module.' }
 	'Clear-RecycleBin' = @{ What = 'Empties the Recycle Bin on this computer. On a shared or terminal server this empties everyone''s recycle bin.'; Steps = @('Run it. This cannot be undone, so be sure.'); Tip = '' }
 	'Convert-MailboxOrGroup' = @{ What = 'Converts between a Microsoft 365 group, a distribution list and a shared mailbox - four directions in all. Nothing is deleted: the old item is renamed with ''-old'' on its address and hidden from the address book.'; Steps = @('Pick what you''re converting From and what you want it converted To. Only the sensible targets for your choice are offered.'; 'Read the one-line summary and the "what stays / what''s lost" notes, then type the address (or switch to Bulk and use Open template or Paste list).'; 'Tick "Give the new item this email address" to hand the address over - you can edit the name the old item is renamed to - or untick to leave the old one as it is and give the new one a "-New" address. Then click Convert and confirm the warning.'); Tip = 'Nothing is deleted. When you move the address, the old Microsoft 365 group, distribution list or shared mailbox is kept, just renamed (to the name in "Rename the old item to", ending in -old by default) and hidden from the address book, so you can check the new item first.' }
+	'Recent-Terminations' = @{ What = 'A look back at the people you''ve recently terminated, so you can copy a username or email without digging. The list is kept encrypted on this PC only - it never leaves the machine - and it holds the most recent 50.'; Steps = @('The first time you open it, you set a password. After that you type that password each time to open the list (writing new names never asks for it, so offboarding is never interrupted).'; 'Each person is a card showing when they were terminated, their username and their email. Click the copy icon next to a username or email to copy it.'; 'Click the trash icon on a card to remove just that person from the list. Reset list wipes the whole list and its password (use it if you forget the password - you can''t undo it).'); Tip = 'People are added here automatically when you block them on the Terminate screen - there is nothing to turn on. If you forget the password the list can''t be read; Reset list starts a fresh one. Nothing here is ever uploaded.' }
 	'Terminate-Disable-ADAndEmailAccounts' = @{ What = 'Full offboarding for someone who has left: disables their Active Directory and Microsoft 365 accounts, converts the mailbox to shared, removes licenses and 2FA, and can set an auto-reply and hand the mailbox to a manager.'; Steps = @('Tick what to do (AD, email) and choose the options (who gets the mailbox, an auto-reply).'; 'For the AD part, find the person in the AD user box: type a name or username, or paste their email. Pasting an email - into the Email box, or straight into the AD user box - puts the name part into the AD user box and opens the matching people. Pick the person from the list, always, even when there is only one match. Picking fills in their username and is the confirmation: when you click Block it runs for exactly the person you picked. Changing or clearing the Email box means you pick the person again. Block only asks ''Email doesn''t match'' when the person you picked has their own, different email address (their mailbox address or an alias); it never asks because of your company''s domains or whether you''re signed in. If you click Block without picking anyone, it just opens the list and changes nothing.'; 'Click Block.'); Tip = 'Picking from the list is what lets the AD account be disabled, so you always disable the person you actually chose - even one match needs a click. Block only asks "Email doesn''t match" when the picked account has its own, different email address (its mailbox address or an alias); it never asks because of your company''s domains or whether you''re signed in. If AD is ticked, run it on the server - it stops before changing anything if this computer doesn''t have the Active Directory module.' }
 	'Enable-Archive' = @{ What = 'Turns on the online archive mailbox for someone - extra storage that automatically moves their older mail out of the main inbox. Can also jump-start it or switch on auto-expanding archive.'; Steps = @('Type the mailbox, pick the option, and run.'); Tip = '' }
 	'Get-UserMemberships' = @{ What = 'Shows what a person belongs to and can act as: their security groups, Teams / Microsoft 365 groups, distribution lists, and the mailboxes they can Send As - laid out side by side, one column per type with a count on each. You can look up several people at once, and Copy gives you a tidy plain-text list to paste straight into an email.'; Steps = @('Type one or more email addresses (separate them with commas, semicolons or new lines).'; 'Click Look up - each person gets their own block with the five columns and a total.'; 'Click Copy to put a nicely formatted list on the clipboard, ready to paste into your reply.'); Tip = 'It stays fast by reading cloud groups only (Microsoft 365 / Graph) and the Send As reverse lookup - it does NOT scan every mailbox for Full Access. Dynamic (rule-based) and on-prem-synced groups are listed too, tagged, since they are still real memberships.' }
@@ -1711,6 +1808,8 @@ function OnRunButtonClick {
 		"Convert-MailboxOrGroup" { Convert-MailboxOrGroup }
 		"Convert-UnifiedGroupToDistributionGroup" { Convert-UnifiedGroupToDistributionGroup }
 		"Terminate-Disable-ADAndEmailAccounts" { Terminate-Disable-ADAndEmailAccounts }
+		"Set-UserAccountState" { Set-UserAccountState }
+		"Recent-Terminations" { Show-RecentTerminations }
 		"Enable-Archive" { Enable-Archive }
 		"Get-UserMemberships" { Get-UserMemberships }
 		"Install-RequiredModules" { Install-RequiredModules }
@@ -2689,6 +2788,9 @@ if (-not $env:SP_SHOT -and -not $env:SP_TEST) {
 		if (-not $modDlgShown) { try { Confirm-ModulesAtStartup } catch {} }   # skip the old missing-modules dialog if we already showed one
 	})
 }
+
+# Seed the Logs drawer with the tail of the combined log so it shows earlier sessions too (v3.4.19).
+if (-not $env:SP_SHOT -and -not $env:SP_TEST) { try { Initialize-SpsLogDrawer } catch {} }
 
 # Show MainWindow
 [void]$script:Window.ShowDialog()

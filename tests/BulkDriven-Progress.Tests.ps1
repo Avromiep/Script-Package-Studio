@@ -328,6 +328,69 @@ $deCapStale = DriveCapture { Disable-OneEmail 'leaver@contoso.com' }
 Assert ($deCapStale.Streams -eq $deCapOff.Streams -and $deCapStale.Log -eq $deCapOff.Log) "Disable-OneEmail: same pipeline+printed output + cmdlet log off after a stale run" "staleLen=$($deCapStale.Streams.Length)"
 
 # ===================================================================================================
+# v3.4.19 REORDER: the sign-in lockout (reset password -> revoke sessions -> disable cloud account) runs
+# BEFORE the shared-mailbox conversion, so a missing / un-convertible mailbox can no longer leave a
+# departing employee able to sign in. Mail is still preserved: the mailbox is converted to shared, and the
+# license is removed ONLY after a successful conversion, or when there is genuinely no mailbox to protect.
+# These drive the REAL Disable-OneEmail (loaded above) with throw-toggleable mocks.
+# ===================================================================================================
+Write-Host "v3.4.19 reorder: sign-in lockout runs before the shared-mailbox conversion"
+$script:GmThrow = $false   # Get-Mailbox throws -> no mailbox
+$script:SmThrow = $false   # Set-Mailbox throws -> an existing mailbox won't convert
+$script:UpdThrow = $false  # Update-MgUser throws -> a lockout step fails
+function Get-Mailbox { param($Identity, $ErrorAction) $script:CallLog.Add('get-mailbox'); if ($script:GmThrow) { throw 'the mailbox could not be found' }; [pscustomobject]@{ Identity = 'mb' } }
+function Set-Mailbox { param($Identity, $Type, $ErrorAction) $script:CallLog.Add('set-mailbox'); if ($script:SmThrow) { throw 'the conversion failed' } }
+function Get-MgUserAuthenticationPasswordMethod { param($UserId, $ErrorAction) $script:CallLog.Add('get-pw'); [pscustomobject]@{ Id = 'p' } }
+function Reset-MgUserAuthenticationMethodPassword { param($UserId, $AuthenticationMethodId, $ErrorAction) $script:CallLog.Add('reset-pw') }
+function Revoke-MgUserSignInSession { param($UserId, $ErrorAction) $script:CallLog.Add('revoke') }
+function Update-MgUser { param($UserId, $AccountEnabled, $ErrorAction) $script:CallLog.Add('update-user'); if ($script:UpdThrow) { throw 'could not disable' } }
+function Remove-UserLicenses { param($User) $script:CallLog.Add('rm-lic') }
+
+# (1) happy path: password -> revoke -> disable all BEFORE the conversion; license only AFTER the conversion
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+Disable-OneEmail 'leaver@contoso.com'
+$log = @($script:CallLog)
+$iReset = $log.IndexOf('reset-pw'); $iRevoke = $log.IndexOf('revoke'); $iDisable = $log.IndexOf('update-user'); $iConv = $log.IndexOf('set-mailbox'); $iLic = $log.IndexOf('rm-lic')
+Assert ($iReset -ge 0 -and $iRevoke -gt $iReset -and $iDisable -gt $iRevoke -and $iConv -gt $iDisable) "reorder: password -> revoke -> disable all run BEFORE the shared-mailbox conversion" "log=$($log -join ',')"
+Assert ($iLic -ge 0 -and $iLic -gt $iConv) "reorder: the license is removed AFTER the conversion (mail preserved)" "log=$($log -join ',')"
+
+# (2) an EXISTING mailbox won't convert: the lockout still ran, the license is KEPT, and it throws saying so
+$script:SmThrow = $true
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+$threw = $false; $msg = ''
+try { Disable-OneEmail 'leaver@contoso.com' } catch { $threw = $true; $msg = "$($_.Exception.Message)" }
+$script:SmThrow = $false
+$log = @($script:CallLog)
+Assert (($log -contains 'reset-pw') -and ($log -contains 'revoke') -and ($log -contains 'update-user')) "convert fails: the sign-in lockout still ran (password + revoke + disable)" "log=$($log -join ',')"
+Assert (-not ($log -contains 'rm-lic')) "convert fails on an existing mailbox: the license is KEPT so no mail is lost" "log=$($log -join ',')"
+Assert ($threw -and $msg -match 'sign-in was blocked' -and $msg -match 'license was left in place') "convert fails: throws saying sign-in WAS blocked and the license was kept" "msg=$msg"
+
+# (3) NO mailbox at all: the lockout still ran, no conversion attempted, and de-licensing is SAFE (runs), no throw
+$script:GmThrow = $true
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+$threw = $false
+try { Disable-OneEmail 'leaver@contoso.com' } catch { $threw = $true }
+$script:GmThrow = $false
+$log = @($script:CallLog)
+Assert (-not $threw) "no mailbox: Disable-OneEmail completes without throwing" "threw=$threw"
+Assert (($log -contains 'reset-pw') -and ($log -contains 'revoke') -and ($log -contains 'update-user')) "no mailbox: the sign-in lockout still ran" "log=$($log -join ',')"
+Assert (-not ($log -contains 'set-mailbox')) "no mailbox: no conversion attempted past the failed Get-Mailbox" "log=$($log -join ',')"
+Assert ($log -contains 'rm-lic') "no mailbox: de-licensing still runs (there's no mailbox to protect)" "log=$($log -join ',')"
+
+# (4) a LOCKOUT step fails (disable throws): throws 'may NOT be fully blocked', yet still converts + de-licenses
+$script:UpdThrow = $true
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+$threw = $false; $msg = ''
+try { Disable-OneEmail 'leaver@contoso.com' } catch { $threw = $true; $msg = "$($_.Exception.Message)" }
+$script:UpdThrow = $false
+$log = @($script:CallLog)
+Assert ($threw -and $msg -match 'may NOT be fully blocked' -and $msg -match 'disable the cloud account') "a lockout step failing throws the 'may NOT be fully blocked' error naming the step" "msg=$msg"
+Assert (($log -contains 'set-mailbox') -and ($log -contains 'rm-lic')) "a lockout hiccup still lets the mailbox convert + de-license (all steps attempted)" "log=$($log -join ',')"
+
+# restore the plain (non-throwing) Disable-OneEmail mocks for any later section that drives it
+$script:GmThrow = $false; $script:SmThrow = $false; $script:UpdThrow = $false
+
+# ===================================================================================================
 # test d / L27: the six single paths must behave exactly as at 944feae. Two-part proof:
 #   (1) every single ENTRY handler is byte-identical to 944feae (this follow-up changed only shared
 #       helpers + bulk handlers, never the single wrappers), and

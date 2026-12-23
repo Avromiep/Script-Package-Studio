@@ -3,6 +3,7 @@
 # and tenant ids; settings.ini holds per-machine window/theme state (the app
 # recreates it with defaults on first run).
 Logs/
+Vault/
 tenants.json
 settings.ini
 Script-Package*Setup.exe

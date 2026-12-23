@@ -170,6 +170,57 @@ function Assert-MgUserNotExists([string]$UserPrincipalName) {
 	if ($u) { throw "an account with the email '$UserPrincipalName' already exists in the tenant - skipped so it isn't overwritten" }
 }
 
+# ----- Set-UserAccountState (v3.4.19) write helpers: enable (+unlock) / disable ONE AD account -----
+# Act EXACTLY on the given sAMAccountName (the one the user picked from the dropdown and that was re-read
+# right before this). Throw on failure so the caller reports the truth. A sAMAccountName is a username,
+# not an address or SID, so logging it is within the no-addresses rule (same as Block-User / Disable-OneAd).
+# Enable also clears a lockout (Unlock-ADAccount): "unblock" should leave the account usable, and an account
+# can be both disabled AND locked. Unlock is best-effort - a not-locked account makes Unlock-ADAccount a
+# harmless no-op, and if it can't unlock we still report the enable that succeeded.
+function Enable-OneAdAccount([string]$Sam) {
+	Set-ItemStatus "${Sam}: enabling the AD account"
+	Import-Module ActiveDirectory -ErrorAction Stop
+	Enable-ADAccount -Identity $Sam -ErrorAction Stop
+	Write-Host "Enabled AD account $Sam." -ForegroundColor Cyan
+	try { Unlock-ADAccount -Identity $Sam -ErrorAction Stop; Write-Host "  cleared any lockout on $Sam." -ForegroundColor Cyan }
+	catch { Write-Host "  couldn't clear the lockout on $Sam (it may not be locked): $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+function Disable-OneAdAccount([string]$Sam) {
+	Set-ItemStatus "${Sam}: disabling the AD account"
+	Import-Module ActiveDirectory -ErrorAction Stop
+	Disable-ADAccount -Identity $Sam -ErrorAction Stop
+	Write-Host "Disabled AD account $Sam." -ForegroundColor Cyan
+}
+
+function New-ADAccountStateDialog {
+	New-StyledDialog -Title 'Enable / Disable AD account' -Icon '&#xEEE3;' -BodyXaml @'
+<StackPanel Margin="16" Width="380">
+	<Border Style="{DynamicResource Card}">
+		<StackPanel>
+			<TextBlock Text="Find the user" Style="{DynamicResource H3}"/>
+			<TextBlock Style="{DynamicResource Small}" TextWrapping="Wrap" Margin="0,4,0,0" Text="Start typing a name or username and pick the person from the list. Picking them shows whether their account is disabled or locked out."/>
+			<Grid Margin="0,12,0,0">
+				<Grid.ColumnDefinitions><ColumnDefinition Width="90"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+				<TextBlock Text="AD user" Style="{DynamicResource Dim}" VerticalAlignment="Center"/>
+				<TextBox x:Name="UserInput" Grid.Column="1"/>
+			</Grid>
+		</StackPanel>
+	</Border>
+	<Border Style="{DynamicResource Card}" Margin="0,12,0,0">
+		<StackPanel>
+			<TextBlock Text="Status" Style="{DynamicResource H3}"/>
+			<TextBlock x:Name="StatusText" Style="{DynamicResource Dim}" TextWrapping="Wrap" Margin="0,8,0,0" Text="Pick a user above to see whether their account is enabled, disabled or locked out."/>
+		</StackPanel>
+	</Border>
+	<Grid Margin="0,14,0,0">
+		<Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+		<Button x:Name="DisableBtn" Style="{DynamicResource BtnDanger}" Content="Disable" IsEnabled="False"/>
+		<Button x:Name="EnableBtn" Style="{DynamicResource BtnPrimary}" Content="Enable &amp; unlock" Grid.Column="2" IsEnabled="False"/>
+	</Grid>
+</StackPanel>
+'@
+}
+
 function New-BlockUserDialog {
 	New-StyledDialog -Title 'Block-User' -Icon '&#xEEE3;' -BodyXaml @'
 <StackPanel Margin="16" Width="360">
@@ -466,6 +517,255 @@ function Block-User {
 	[void]$ScriptForm2.ShowDialog()
 
 	Stop-Transcript
+}
+
+# ---------------------------------------------------------------------------
+# Set-UserAccountState (v3.4.19): search for an AD user (same type-ahead dropdown as Terminate), see whether
+# the account is disabled / locked out, and Enable (+unlock) or Disable it. Read-only until a button is
+# clicked: the dropdown only reads (Find-AdUsersForEnableDisable), picking shows the status (Read-AdAccount-
+# Status), and a change acts ONLY on the picked, re-verified sAMAccountName (never the raw box text). Disable
+# is reversible (Enable is right there), so picking the person IS the confirmation - no extra modal.
+function Set-UserAccountState {
+	Start-Transcript -IncludeInvocationHeader -Path ".\Logs\Set-UserAccountState.txt"
+	Write-Host "Running Set-UserAccountState script..."
+	$progressBar1.Value = 10
+	if (-not (Confirm-ADAvailable)) { $progressBar1.Value = 0; Stop-Transcript; return }
+
+	$stateCtx = @{ Sam = ''; Name = '' }
+
+	function Show-AccountState {
+		if (-not $stateCtx.Sam) { $statusText.Text = 'Pick a user above to see whether their account is enabled, disabled or locked out.'; $enableBtn.IsEnabled = $false; $disableBtn.IsEnabled = $false; return }
+		$st = Read-AdAccountStatus $stateCtx.Sam
+		if (-not $st.Found) {
+			$statusText.Text = if ($st.Error) { "Couldn't read $($stateCtx.Sam) in AD - pick the person again." } else { "Couldn't find $($stateCtx.Sam) in AD - pick the person again." }
+			$stateCtx.Sam = ''; $stateCtx.Name = ''; $enableBtn.IsEnabled = $false; $disableBtn.IsEnabled = $false
+			return
+		}
+		$bits = @(if ($st.Enabled) { 'Enabled' } else { 'Disabled' })
+		if ($st.LockedOut) { $bits += 'Locked out' }
+		$statusText.Text = "$($st.Name) ($($st.Sam)) - " + ($bits -join ' / ') + "."
+		# Enable & unlock helps when disabled OR locked; Disable only when currently enabled. Grey out the no-op.
+		$enableBtn.IsEnabled = ((-not $st.Enabled) -or $st.LockedOut)
+		$disableBtn.IsEnabled = [bool]$st.Enabled
+	}
+
+	function OnAccountUserPicked($row) {
+		if (-not $row -or $row.IsInfo -or -not $row.Pickable -or -not "$($row.Sam)".Trim()) { return }
+		if (Test-ScriptRunBusy $userInput) { return }
+		$stateCtx.Sam = "$($row.Sam)"; $stateCtx.Name = "$($row.Name)"
+		Show-AccountState
+	}
+
+	function Invoke-AccountStateChange([string]$Action) {
+		if (-not $stateCtx.Sam) { Show-Notice 'Pick a user first' 'Type a name or username and pick the person from the list first.' 'Warn'; return }
+		if (-not (Confirm-ADAvailable)) { return }
+		$sam = $stateCtx.Sam
+		# Re-verify the picked account EXACTLY right before changing it - fail closed, so a bad read changes nothing.
+		$chk = Read-AdAccountStatus $sam
+		if (-not $chk.Found -or "$($chk.Sam)" -ne $sam) {
+			$statusText.Text = "Couldn't confirm $sam in AD - pick the person again."
+			$stateCtx.Sam = ''; $stateCtx.Name = ''; $enableBtn.IsEnabled = $false; $disableBtn.IsEnabled = $false
+			return
+		}
+		$progressBar1.Value = 20
+		Lock-ScriptWindow $ScriptForm
+		try {
+			if ($Action -eq 'Enable') { Enable-OneAdAccount $sam; $doneWord = 'enabled' }
+			else { Disable-OneAdAccount $sam; $doneWord = 'disabled' }
+			$progressBar1.Value = 70
+			Show-AccountState
+			Complete-Progress "Done: $sam $doneWord"
+			Show-Notice 'Done' "$sam was $doneWord." 'Info'
+		} catch {
+			$verb = $Action.ToLower()
+			Write-Host "Couldn't $verb $sam`: $($_.Exception.Message)" -ForegroundColor Red
+			Complete-Progress "Couldn't $verb $sam"
+			Show-Notice "Couldn't $verb the account" "$sam was NOT changed: $($_.Exception.Message)" 'Error'
+		} finally { Unlock-ScriptWindow }
+		$progressBar1.Value = 0
+	}
+
+	$ScriptForm = New-ADAccountStateDialog
+	$userInput = $ScriptForm.FindName('UserInput')
+	$statusText = $ScriptForm.FindName('StatusText')
+	$enableBtn = $ScriptForm.FindName('EnableBtn')
+	$disableBtn = $ScriptForm.FindName('DisableBtn')
+	Enable-ADUserAutocomplete $userInput -AlwaysOn -Finder { Find-AdUsersForEnableDisable $args[0] } -OnPick { OnAccountUserPicked $args[0] }
+	Set-FieldWatermark $userInput 'Name or username'
+	# Any manual edit invalidates the pick. (The picker's own box-write fires this first, then calls OnPick,
+	# which re-sets the pick and the status - so a real pick survives, but typing clears it.)
+	$userInput.Add_TextChanged({
+		$stateCtx.Sam = ''; $stateCtx.Name = ''
+		$enableBtn.IsEnabled = $false; $disableBtn.IsEnabled = $false
+		$statusText.Text = 'Pick a user above to see whether their account is enabled, disabled or locked out.'
+	})
+	$enableBtn.Add_Click({ Invoke-AccountStateChange 'Enable' })
+	$disableBtn.Add_Click({ Invoke-AccountStateChange 'Disable' })
+	$progressBar1.Value = 0
+	Write-Host "Loaded Set-UserAccountState form."
+	CheckForErrors
+	[void]$ScriptForm.ShowDialog()
+	Stop-Transcript
+}
+
+# ===========================================================================
+# Recently terminated users - a read-only viewer over the encrypted vault (v3.4.19).
+# The crypto, storage and the 50-cap live in src/vault.ps1; this is only the window. Cards are built
+# programmatically (New-Object, not XamlReader) so no new window/XAML surface is added (WindowPlacement F2).
+# ===========================================================================
+function New-RecentTerminationsDialog {
+	New-StyledDialog -Title 'Recently terminated' -Icon '&#xE7BC;' -HelpKey 'Recent-Terminations' -BodyXaml @'
+<StackPanel Margin="16" Width="440">
+	<TextBlock Text="Recently terminated users" Style="{DynamicResource H3}"/>
+	<TextBlock x:Name="StatusText" Style="{DynamicResource Small}" Foreground="{DynamicResource TextDimBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Text="Loading..."/>
+	<ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="430" Margin="0,12,0,0">
+		<StackPanel x:Name="CardHost"/>
+	</ScrollViewer>
+	<Grid Margin="0,14,0,0">
+		<Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+		<Button x:Name="ResetBtn" Style="{DynamicResource BtnDanger}" Content="Reset list..."/>
+		<Button x:Name="CloseBtn" Style="{DynamicResource BtnPrimary}" Content="Close" Grid.Column="2"/>
+	</Grid>
+</StackPanel>
+'@
+}
+
+function New-VaultPasswordDialog([string]$Mode) {
+	$intro = if ($Mode -eq 'set') { "Set a password to protect the recently-terminated list. You'll type it each time you open the list. If you forget it, the list can't be read - you'd have to Reset and start a fresh list." } else { 'Type your password to open the recently-terminated list.' }
+	$intro = [System.Security.SecurityElement]::Escape($intro)
+	$confirmRow = if ($Mode -eq 'set') { '<TextBlock Text="Confirm password" Style="{DynamicResource Dim}" Margin="0,10,0,0"/><PasswordBox x:Name="Pwd2" Margin="0,4,0,0"/>' } else { '' }
+	$title = if ($Mode -eq 'set') { 'Set a password' } else { 'Unlock the list' }
+	New-StyledDialog -Title $title -Icon '&#xE72E;' -HelpKey 'Recent-Terminations' -BodyXaml @"
+<StackPanel Margin="16" Width="360">
+	<TextBlock Style="{DynamicResource Small}" TextWrapping="Wrap" Text="$intro"/>
+	<TextBlock Text="Password" Style="{DynamicResource Dim}" Margin="0,12,0,0"/>
+	<PasswordBox x:Name="Pwd" Margin="0,4,0,0"/>
+	$confirmRow
+	<TextBlock x:Name="PwErr" Style="{DynamicResource Small}" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+	<Grid Margin="0,14,0,0">
+		<Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+		<Button x:Name="CancelBtn" Style="{DynamicResource BtnGhost}" Content="Cancel"/>
+		<Button x:Name="OkBtn" Style="{DynamicResource BtnPrimary}" Content="OK" Grid.Column="2"/>
+	</Grid>
+</StackPanel>
+"@
+}
+
+# Ask for the password (Mode 'set' = create + confirm; 'enter' = just type it). Returns the string or $null.
+function Get-VaultPassword([string]$Mode) {
+	$dlg = New-VaultPasswordDialog $Mode
+	$pwd = $dlg.FindName('Pwd'); $pwd2 = $dlg.FindName('Pwd2'); $err = $dlg.FindName('PwErr')
+	$ok = $dlg.FindName('OkBtn'); $cancel = $dlg.FindName('CancelBtn')
+	$script:__vaultPw = $null
+	$ok.Add_Click({
+			$p = $pwd.Password
+			if (-not $p) { $err.Text = 'Type a password.'; $err.Visibility = 'Visible'; return }
+			if ($Mode -eq 'set') {
+				if ($p.Length -lt 6) { $err.Text = 'Use at least 6 characters.'; $err.Visibility = 'Visible'; return }
+				if ($p -ne $pwd2.Password) { $err.Text = "The two passwords don't match."; $err.Visibility = 'Visible'; return }
+			}
+			$script:__vaultPw = $p; $dlg.DialogResult = $true; $dlg.Close()
+		}.GetNewClosure())
+	$cancel.Add_Click({ $dlg.DialogResult = $false; $dlg.Close() }.GetNewClosure())
+	[void]$dlg.ShowDialog()
+	$r = $script:__vaultPw; $script:__vaultPw = $null; return $r
+}
+
+function New-VaultTextBlock([string]$Text, [string]$StyleKey, [string]$FgKey, [bool]$Wrap) {
+	$t = New-Object System.Windows.Controls.TextBlock
+	$t.Text = "$Text"
+	if ($Wrap) { $t.TextWrapping = 'Wrap' } else { $t.TextTrimming = 'CharacterEllipsis' }
+	if ($StyleKey) { $t.SetResourceReference([System.Windows.FrameworkElement]::StyleProperty, $StyleKey) }
+	if ($FgKey) { $t.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, $FgKey) }
+	$t
+}
+function New-VaultIconButton([int]$Glyph, [string]$Tip) {
+	$b = New-Object System.Windows.Controls.Button
+	$tb = New-Object System.Windows.Controls.TextBlock
+	$tb.Text = [string][char]$Glyph
+	$tb.SetResourceReference([System.Windows.Controls.TextBlock]::FontFamilyProperty, 'IconFont')
+	$b.Content = $tb; $b.ToolTip = $Tip; $b.Padding = '8,4'; $b.VerticalAlignment = 'Center'
+	$b.SetResourceReference([System.Windows.FrameworkElement]::StyleProperty, 'BtnGhost')
+	$b
+}
+# One "label : value [copy]" row for a username or email.
+function New-VaultCopyRow([string]$Label, [string]$Value) {
+	$g = New-Object System.Windows.Controls.Grid; $g.Margin = '0,8,0,0'
+	foreach ($w in @(([System.Windows.GridLength]::new(70)), ([System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)), [System.Windows.GridLength]::Auto)) {
+		$cd = New-Object System.Windows.Controls.ColumnDefinition; $cd.Width = $w; $g.ColumnDefinitions.Add($cd)
+	}
+	$lab = New-VaultTextBlock $Label 'Dim' $null $false; $lab.VerticalAlignment = 'Center'; [System.Windows.Controls.Grid]::SetColumn($lab, 0)
+	$val = New-VaultTextBlock $Value $null $null $false; $val.VerticalAlignment = 'Center'; [System.Windows.Controls.Grid]::SetColumn($val, 1)
+	$copy = New-VaultIconButton 0xE8C8 "Copy $Label"; [System.Windows.Controls.Grid]::SetColumn($copy, 2)
+	$copy.Add_Click({ try { [System.Windows.Clipboard]::SetText("$Value") } catch {} }.GetNewClosure())
+	$g.Children.Add($lab) | Out-Null; $g.Children.Add($val) | Out-Null; $g.Children.Add($copy) | Out-Null
+	$g
+}
+# One card per terminated person: when/tenant + a trash icon, then a Username row and an Email row.
+function New-TerminationCard($Entry, [scriptblock]$OnTrash) {
+	$card = New-Object System.Windows.Controls.Border
+	$card.SetResourceReference([System.Windows.FrameworkElement]::StyleProperty, 'Card')
+	$card.Margin = '0,0,0,10'
+	$sp = New-Object System.Windows.Controls.StackPanel
+	$hg = New-Object System.Windows.Controls.Grid
+	foreach ($w in @(([System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)), [System.Windows.GridLength]::Auto)) {
+		$cd = New-Object System.Windows.Controls.ColumnDefinition; $cd.Width = $w; $hg.ColumnDefinitions.Add($cd)
+	}
+	$whenTxt = try { ([datetime]$Entry.When).ToString('MMM d, yyyy  h:mm tt') } catch { "$($Entry.When)" }
+	$meta = if ($Entry.Tenant) { "$whenTxt    -    $($Entry.Tenant)" } else { $whenTxt }
+	$mt = New-VaultTextBlock $meta 'Small' 'TextDimBrush' $true; $mt.VerticalAlignment = 'Center'; [System.Windows.Controls.Grid]::SetColumn($mt, 0)
+	$trash = New-VaultIconButton 0xE74D 'Remove this card from the list'; [System.Windows.Controls.Grid]::SetColumn($trash, 1)
+	$trash.Add_Click({ & $OnTrash "$($Entry.Id)" }.GetNewClosure())
+	$hg.Children.Add($mt) | Out-Null; $hg.Children.Add($trash) | Out-Null
+	$sp.Children.Add($hg) | Out-Null
+	if ($Entry.Username) { $sp.Children.Add((New-VaultCopyRow 'Username' $Entry.Username)) | Out-Null }
+	if ($Entry.Email) { $sp.Children.Add((New-VaultCopyRow 'Email' $Entry.Email)) | Out-Null }
+	$card.Child = $sp
+	$card
+}
+
+function Show-RecentTerminations {
+	# Nothing recorded yet - a plain "nothing here" window, no password needed.
+	if (-not (Test-SpsVaultExists)) {
+		$dlg0 = New-RecentTerminationsDialog
+		$dlg0.FindName('StatusText').Text = "No terminated users have been recorded yet. After you block someone on the Terminate screen, they'll show up here."
+		$dlg0.FindName('ResetBtn').Visibility = 'Collapsed'
+		$dlg0.FindName('CloseBtn').Add_Click({ $dlg0.Close() }.GetNewClosure())
+		[void]$dlg0.ShowDialog(); return
+	}
+	# First time: set a password. After that: type it. (Writing new entries never needs the password.)
+	$firstTime = -not (Test-SpsVaultPasswordSet)
+	$pw = Get-VaultPassword $(if ($firstTime) { 'set' } else { 'enter' })
+	if ($null -eq $pw) { return }
+	if ($firstTime) {
+		try { [void](Set-SpsVaultPassword $pw) } catch { Show-Notice 'Could not set the password' "$($_.Exception.Message)" 'Error'; return }
+	}
+	$priv = Unlock-SpsVaultPrivateKey $pw
+	if (-not $priv) { Show-Notice 'Wrong password' "That password didn't unlock the list. Try again, or use Reset list if you've forgotten it." 'Warn'; return }
+
+	$dlg = New-RecentTerminationsDialog
+	$cardHost = $dlg.FindName('CardHost'); $status = $dlg.FindName('StatusText')
+	$resetBtn = $dlg.FindName('ResetBtn'); $closeBtn = $dlg.FindName('CloseBtn')
+	$script:__vaultPrivCur = $priv
+	$script:__vaultRebuild = $null
+	$rebuild = {
+		$cardHost.Children.Clear()
+		$entries = @(Get-SpsVaultEntries $script:__vaultPrivCur)
+		if (-not $entries.Count) { $status.Text = 'No recently terminated users to show.'; $resetBtn.Visibility = 'Collapsed'; return }
+		$status.Text = "$($entries.Count) recently terminated, newest first. Use the copy icon to copy a username or email, or the trash icon to remove a card."
+		foreach ($en in $entries) {
+			$cardHost.Children.Add((New-TerminationCard $en { param($id) [void](Remove-SpsVaultEntry $id); & $script:__vaultRebuild })) | Out-Null
+		}
+	}.GetNewClosure()
+	$script:__vaultRebuild = $rebuild
+	& $rebuild
+	$resetBtn.Add_Click({
+			$ans = Confirm-YesNo 'Reset the list?' "This permanently erases the recently-terminated list and its password. It can't be undone. Continue?" -DefaultNo
+			if ($ans -and $ans.Yes) { [void](Reset-SpsVault); $script:__vaultPrivCur = $null; $cardHost.Children.Clear(); $status.Text = 'The list has been reset.'; $resetBtn.Visibility = 'Collapsed' }
+		}.GetNewClosure())
+	$closeBtn.Add_Click({ $script:__vaultPrivCur = $null; $dlg.Close() }.GetNewClosure())
+	[void]$dlg.ShowDialog()
+	$script:__vaultPrivCur = $null
 }
 
 # ---------------------------------------------------------------------------
@@ -2263,36 +2563,56 @@ function Terminate-Disable-ADAndEmailAccounts {
 		Write-Host "Disabled AD account $username." -ForegroundColor Cyan
 	}
 
-	# The full email offboarding for one mailbox. Throws if the mailbox can't be found. All steps are
-	# attempted (so licenses/MFA still get cleaned up even if an earlier one hiccups), but the three that
-	# actually LOCK THE PERSON OUT - reset password, revoke sessions, disable the cloud account - are
-	# tracked, and if any of them failed the function THROWS at the end. That way a row never reports
-	# "Disabled" while the account is really still usable (the fired-employee risk).
+	# The full email offboarding for one mailbox. v3.4.19: BLOCK SIGN-IN FIRST. The three steps that actually
+	# lock the person out - reset the password, revoke sessions, disable the cloud account - now run BEFORE the
+	# shared-mailbox conversion, so a mailbox that is missing or won't convert can no longer leave a departing
+	# employee still able to sign in (the old order stopped at the conversion and never reached the lockout).
+	# Mail is still preserved: the mailbox is converted to shared, and the license is removed ONLY after a
+	# successful conversion - or when there is genuinely no mailbox to protect - so de-licensing never starts
+	# the 30-day deletion of a still-user mailbox. Every step is attempted; the three lockout steps are tracked
+	# and the function THROWS at the end if any failed (a row never reports "Disabled" while the account is
+	# really still usable - the fired-employee risk), and it also throws if an EXISTING mailbox couldn't be
+	# converted (sign-in was still blocked - the thrown message says so, and the license was left in place).
 	function Disable-OneEmail([string]$email, [double]$SubBase = -1, [double]$SubTotal = 0) {
 		# $SubBase/$SubTotal let the BULK Disable loop fold this mailbox's 6 steps into the row's overall-bar
 		# share. They're off by default, and the sub-helper no-ops anyway on the single Terminate path.
-		Set-ItemStatus "${email}: converting to shared mailbox"
-		$mailbox = Get-Mailbox -Identity $email -ErrorAction Stop
-		Set-Mailbox -Identity $email -Type Shared -ErrorAction Stop
-		Write-Host "Converted $email to a shared mailbox." -ForegroundColor Cyan
-		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 1) $SubTotal }   # converted to shared
 		$critical = @()
 		Set-ItemStatus "${email}: resetting password"
 		try { $pm = Get-MgUserAuthenticationPasswordMethod -UserId $email -ErrorAction Stop; Reset-MgUserAuthenticationMethodPassword -UserId $email -AuthenticationMethodId $pm.Id -ErrorAction Stop | Out-Null; Write-Host "  reset password." } catch { Write-Host "  couldn't reset password: $($_.Exception.Message)" -ForegroundColor Yellow; $critical += "reset the password ($($_.Exception.Message))" }
-		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 2) $SubTotal }   # password reset
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 1) $SubTotal }   # password reset
 		Set-ItemStatus "${email}: signing out"
 		try { Revoke-MgUserSignInSession -UserId $email -ErrorAction Stop | Out-Null; Write-Host "  revoked sessions." } catch { Write-Host "  couldn't revoke sessions: $($_.Exception.Message)" -ForegroundColor Yellow; $critical += "revoke sessions ($($_.Exception.Message))" }
-		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 3) $SubTotal }   # signed out
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 2) $SubTotal }   # signed out
 		Set-ItemStatus "${email}: disabling account"
 		try { Update-MgUser -UserId $email -AccountEnabled:$false -ErrorAction Stop; Write-Host "  disabled the cloud account." } catch { Write-Host "  couldn't disable cloud account: $($_.Exception.Message)" -ForegroundColor Yellow; $critical += "disable the cloud account ($($_.Exception.Message))" }
-		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 4) $SubTotal }   # cloud account disabled
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 3) $SubTotal }   # cloud account disabled
+		# Now preserve the mailbox: convert to shared BEFORE any license is removed. A missing mailbox is NOT a
+		# failure here (there's nothing to preserve - e.g. a user who never had Exchange); an existing mailbox
+		# that won't convert IS surfaced, and the license is then kept so the mail can't be lost.
+		$hadMailbox = $false; $converted = $false; $mailboxErr = ''
+		Set-ItemStatus "${email}: converting to shared mailbox"
+		try {
+			$mailbox = Get-Mailbox -Identity $email -ErrorAction Stop
+			$hadMailbox = $true
+			Set-Mailbox -Identity $email -Type Shared -ErrorAction Stop
+			$converted = $true
+			Write-Host "Converted $email to a shared mailbox." -ForegroundColor Cyan
+		} catch {
+			if ($hadMailbox) { $mailboxErr = "$($_.Exception.Message)"; Write-Host "  couldn't convert to a shared mailbox: $mailboxErr" -ForegroundColor Yellow }
+			else { Write-Host "  no mailbox found to convert to shared - skipping (nothing to preserve)." -ForegroundColor Yellow }
+		}
+		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 4) $SubTotal }   # converted to shared
 		Set-ItemStatus "${email}: removing licenses"
-		Remove-UserLicenses $email
+		# Remove licenses only when the mailbox is safely shared, or when there was no mailbox at all. If an
+		# existing mailbox failed to convert, KEEP the license so no mail is lost - the throw below flags it.
+		if ($converted -or -not $hadMailbox) { Remove-UserLicenses $email }
+		else { Write-Host "  left the license in place (mailbox not yet shared) so no mail is lost." -ForegroundColor Yellow }
 		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 5) $SubTotal }   # licenses removed
 		Set-ItemStatus "${email}: removing MFA methods"
 		try { $n = Clear-UserAuthMethods $email; if ($n -gt 0) { Write-Host "  removed $n MFA method(s)." } else { Write-Host "  no MFA methods to remove." } } catch { Write-Host "  couldn't clear MFA methods: $($_.Exception.Message)" -ForegroundColor Yellow }
 		if ($SubTotal -gt 0 -and $SubBase -ge 0) { Step-SubProgress ($SubBase + 6) $SubTotal }   # MFA methods removed
 		if ($critical.Count) { throw "the account may NOT be fully blocked - couldn't " + ($critical -join '; ') + ". Check it in the admin center." }
+		if ($hadMailbox -and -not $converted) { throw "sign-in was blocked, but the mailbox couldn't be converted to shared ($mailboxErr), so the license was left in place to avoid losing mail. Convert it to shared in the admin center, then remove the license." }
 	}
 
 	# Returns @{ State = Set | Skipped | Failed; Reason } so the caller can report the truth (a failed
@@ -2606,6 +2926,14 @@ function Terminate-Disable-ADAndEmailAccounts {
 		elseif ($done) { Show-Notice 'Done' "Blocked $done." 'Info' }
 		elseif ($errors.Count) { Show-Notice "Couldn't block" ("Nothing was blocked:`n`n" + ($errors -join "`n")) 'Error' }
 		else { Show-Notice 'Nothing done' 'Nothing to block.' 'Warn' }
+		# v3.4.19: remember who was terminated in the encrypted "recently terminated" vault (silent, no password
+		# to write; see src/vault.ps1). Only when something was actually blocked. Never breaks the termination.
+		if ($didEmail -or $didAd) {
+			$vUser = if ($didAd) { $adSam } elseif ($email -match '^[^@]+@') { ($email -split '@', 2)[0] } else { '' }
+			$vMail = if ($didEmail) { $email } else { '' }
+			$vTen = if ($script:ActiveTenant) { "$($script:ActiveTenant.name)" } else { '' }
+			try { [void](Add-SpsVaultEntry $vUser $vMail $vTen) } catch {}
+		}
 		} finally { Unlock-ScriptWindow; Reset-LookupStamp; if ($adCtx) { $adCtx.AutoFilled = ''; $adCtx.PastedEmail = '' } }   # C1: a completed/errored/thrown Block run clears the AD confirm stamp, the auto-fill and the pasted-email memory, so the next Block click needs a fresh pick
 		$progressBar1.Value = 0
 	}
@@ -2681,7 +3009,12 @@ function Terminate-Disable-ADAndEmailAccounts {
 					}
 					$ran = $true
 				}
-				if ($ran) { $done.Add($who) }
+				if ($ran) {
+					$done.Add($who)
+					# v3.4.19: remember this terminated person in the encrypted vault (silent; see src/vault.ps1).
+					$vTen = if ($script:ActiveTenant) { "$($script:ActiveTenant.name)" } else { '' }
+					try { [void](Add-SpsVaultEntry ($(if ($blockAd -and $u) { $u } else { '' })) ($(if ($blockEmail -and $e) { $e } else { '' })) $vTen) } catch {}
+				}
 				else { $skippedRows++; Write-Host "  skipped $who - nothing selected applied to this row." -ForegroundColor Yellow }
 			} catch { Write-Host "Failed $who`: $($_.Exception.Message)" -ForegroundColor Red; $failed.Add("$who - $($_.Exception.Message)") }
 		}

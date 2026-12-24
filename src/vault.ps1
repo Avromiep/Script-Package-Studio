@@ -18,7 +18,16 @@
 
 $script:SpsVaultCap = 50
 $script:SpsVaultIters = 200000
-if (-not $script:SpsVaultDir) { $script:SpsVaultDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'Vault' }
+# The vault MUST live in a STABLE per-user location so the view password and the list survive app updates,
+# reinstalls, and running the portable zip from a fresh extraction. Using the app folder (<app>\Vault) moved
+# with every update / re-extraction, so the saved password was never read back - the viewer kept asking to
+# create one. %LOCALAPPDATA%\Script-Package-Studio\Vault is per-user, always writable, and never moves.
+if (-not $script:SpsVaultDir) {
+	$base = $env:LOCALAPPDATA
+	if (-not $base) { $base = Join-Path $env:USERPROFILE 'AppData\Local' }
+	if (-not $base) { $base = (Split-Path $PSScriptRoot -Parent) }   # last-resort fallback
+	$script:SpsVaultDir = Join-Path $base 'Script-Package-Studio\Vault'
+}
 
 function Get-SpsVaultPaths([string]$Dir = $script:SpsVaultDir) {
 	@{ Dir = $Dir; Meta = (Join-Path $Dir 'vault.meta.json'); Dat = (Join-Path $Dir 'vault.dat') }
@@ -68,6 +77,11 @@ function Write-SpsVaultMeta([object]$Meta, [string]$Dir = $script:SpsVaultDir) {
 function Initialize-SpsVault([string]$Dir = $script:SpsVaultDir) {
 	$meta = Read-SpsVaultMeta $Dir
 	if ($meta) { return $meta }
+	# SAFETY: never recreate over an existing meta file. If the file is there but didn't parse, it's corrupt,
+	# not absent - recreating would silently wipe the password and make every saved entry unreadable. Surface
+	# it instead. (A genuinely absent file is the only case that creates a fresh keypair below.)
+	$p = Get-SpsVaultPaths $Dir
+	if (Test-Path -LiteralPath $p.Meta) { throw "The recently-terminated vault file is unreadable ($($p.Meta)). Use Reset list to start fresh." }
 	$rsa = [System.Security.Cryptography.RSA]::Create(3072)
 	try {
 		$pubXml = $rsa.ToXmlString($false)            # public key (XML text; PowerShell-friendly, no ByRef span)

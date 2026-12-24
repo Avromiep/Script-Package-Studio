@@ -74,6 +74,18 @@ try {
 	$eCap = @(Get-SpsVaultEntries (Unlock-SpsVaultPrivateKey 'Correct horse 42'))
 	Assert ($eCap[0].Username -eq 'user59') "the newest entry is kept after the cap trims the oldest"
 
+	# ---- safety: a corrupt meta file is never silently recreated (would wipe the password + entries) ----
+	Write-Host "corrupt meta is not silently recreated"
+	$metaPath = Join-Path $tmp 'vault.meta.json'
+	$goodMeta = Get-Content -LiteralPath $metaPath -Raw
+	Set-Content -LiteralPath $metaPath -Value '{ this is not valid json' -Encoding UTF8
+	$threw = $false; try { Initialize-SpsVault | Out-Null } catch { $threw = $true }
+	Assert $threw "Initialize throws on a corrupt (but present) meta instead of recreating it"
+	Assert ((Get-Content -LiteralPath $metaPath -Raw) -match 'not valid json') "the corrupt meta file was left untouched, not overwritten with a fresh keypair"
+	Assert (-not (Add-SpsVaultEntry 'x' 'x@y.com' 'Z')) "Add fails closed on a corrupt meta (never wipes it)"
+	Assert ((Get-Content -LiteralPath $metaPath -Raw) -match 'not valid json') "Add did not overwrite the corrupt meta either"
+	Set-Content -LiteralPath $metaPath -Value $goodMeta -Encoding UTF8   # restore so reset test runs clean
+
 	# ---- reset ----
 	Write-Host "reset"
 	Assert (Reset-SpsVault) "Reset-SpsVault succeeds"
